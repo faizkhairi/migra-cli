@@ -114,8 +114,9 @@ transaction, followed by its `migra_migrations` tracking row. The SQL is
 split with the same comment- and quote-aware rules as the safety check, so
 no driver needs a multi-statement option (such as `multipleStatements` for
 `mysql2`). A trigger or routine body (`BEGIN ... END`) is sent as one
-statement, so `DELIMITER` is not needed, and a PostgreSQL dollar-quoted body
-is never split. When a statement fails, the error names the file, the
+statement, so `DELIMITER` is not needed. A PostgreSQL dollar-quoted body, or
+a semicolon inside parentheses (a multi-action `CREATE RULE`), never splits a
+statement. When a statement fails, the error names the file, the
 section, the statement's line in the file and the statement itself.
 
 On **PostgreSQL** and **SQLite**, DDL is transactional: a failure partway
