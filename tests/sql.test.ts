@@ -308,6 +308,14 @@ describe('executableStatements', () => {
     ]);
   });
 
+  it('gives the line of the code, not of an executable comment marker on the line above', () => {
+    const sql = 'SELECT 1;\n/*!40101\n  SET a = 1 */;';
+    expect(texts(sql, 'mysql')).toEqual([
+      [1, 'SELECT 1'],
+      [3, '/*!40101\n  SET a = 1 */'],
+    ]);
+  });
+
   it('keeps a trigger whose header names a definer, OR REPLACE or TEMP', () => {
     for (const [header, dialect] of [
       ['CREATE OR REPLACE DEFINER = CURRENT_USER TRIGGER t BEFORE INSERT ON a FOR EACH ROW', 'mysql'],
