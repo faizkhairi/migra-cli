@@ -2,6 +2,9 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { createRequire } from 'node:module';
+import { pathToFileURL } from 'node:url';
 import { lint } from '../src/commands/lint.js';
 import type { MigraConfig } from '../src/types.js';
 
@@ -153,5 +156,34 @@ describe('lint command: JSON output', () => {
     const f = file('001_a.sql', WARN_FILE);
     expect(await lint([f], null, { format: 'json' })).toBe(0);
     expect(json().summary).toEqual({ errors: 0, warnings: 1, info: 0 });
+  });
+});
+
+describe('migra lint: command-line usage errors', () => {
+  // Runs the real CLI entry so commander's own parsing is covered.
+  const tsx = pathToFileURL(createRequire(import.meta.url).resolve('tsx/esm')).href;
+  const entry = join(process.cwd(), 'src', 'index.ts');
+  const run = (...args: string[]) =>
+    spawnSync(process.execPath, ['--import', tsx, entry, 'lint', ...args], {
+      cwd: dir,
+      encoding: 'utf-8',
+    });
+
+  it('exits 0 for a clean file', () => {
+    expect(run(file('001_ok.sql', CLEAN_FILE)).status).toBe(0);
+  });
+
+  it('exits 2, not 1, for an unknown option', () => {
+    const r = run(file('001_ok.sql', CLEAN_FILE), '--bogus');
+    expect(r.stderr).toContain("unknown option '--bogus'");
+    expect(r.status).toBe(2);
+  });
+
+  it('exits 2 for an option missing its value', () => {
+    expect(run('--format').status).toBe(2);
+  });
+
+  it('exits 0 for --help', () => {
+    expect(run('--help').status).toBe(0);
   });
 });

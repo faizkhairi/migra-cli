@@ -273,6 +273,7 @@ CREATE TABLE z (id INT);`;
       ...lintSql(sql, 'up', 0).map((f) => f.rule),
       ...lintSql('ALTER TABLE t ADD INDEX i (c), ALGORITHM=COPY', 'up', 0).map((f) => f.rule),
       ...lintMigration('SELECT 1;').map((f) => f.rule),
+      ...lintMigration('-- UP\nSELECT 1;\n-- DOWN: note\nSELECT 1;').map((f) => f.rule),
     ]);
     expect([...ids].sort()).toEqual(Object.keys(RULES).sort());
   });
@@ -450,5 +451,36 @@ describe('lintMigration: missing sections and BOM', () => {
       ['blocking-drop-primary-key', 2],
       ['no-algorithm-lock', 2],
     ]);
+  });
+});
+
+describe('lintMigration: marker lines with extra text', () => {
+  it('reports a DOWN marker with a note as an error on its line', () => {
+    const f = lintMigration('-- UP\nCREATE TABLE a (id INT);\n-- DOWN: remove it\nDROP TABLE a;');
+    const hit = f.filter((x) => x.rule === 'ambiguous-section-marker');
+    expect(hit.map((x) => [x.severity, x.section, x.line])).toEqual([['error', 'down', 3]]);
+  });
+
+  it('honours --ignore for the marker rule', () => {
+    const f = lintMigration('-- UP\nCREATE TABLE a (id INT);\n-- DOWN: remove it\nDROP TABLE a;', {
+      ignore: ['ambiguous-section-marker'],
+    });
+    expect(f.map((x) => x.rule)).not.toContain('ambiguous-section-marker');
+  });
+});
+
+describe('explicit-blocking-ddl message', () => {
+  const msg = (sql: string) =>
+    lintSql(sql, 'up', 0).find((f) => f.rule === 'explicit-blocking-ddl')?.message ?? '';
+
+  it('mentions the row copy only for ALGORITHM=COPY', () => {
+    expect(msg('ALTER TABLE t ADD INDEX i (c), ALGORITHM=COPY')).toContain('row by row');
+    expect(msg('ALTER TABLE t ADD INDEX i (c), LOCK=SHARED')).not.toContain('row by row');
+    expect(msg('CREATE INDEX i ON t (c) LOCK=SHARED')).not.toContain('row by row');
+  });
+
+  it('says LOCK=EXCLUSIVE blocks reads too', () => {
+    expect(msg('ALTER TABLE t ADD INDEX i (c), LOCK=EXCLUSIVE')).toContain('blocks reads too');
+    expect(msg('ALTER TABLE t ADD INDEX i (c), LOCK=SHARED')).not.toContain('reads');
   });
 });

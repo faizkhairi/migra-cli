@@ -64,6 +64,21 @@ async function guardDestructive(
   );
 }
 
+/**
+ * Refuse a file with a line that looks like a section marker but is not one
+ * (see `parseMigration`): guessing could run the rollback SQL as part of UP.
+ */
+function assertNoAmbiguousMarkers(file: string, markers: { line: number }[]): void {
+  if (markers.length === 0) return;
+  const where =
+    (markers.length > 1 ? 'lines ' : 'line ') + markers.map((m) => m.line).join(', ');
+  const verb = markers.length > 1 ? 'look' : 'looks';
+  throw new Error(
+    `Refusing to run '${file}': ${where} ${verb} like a section marker but ${markers.length > 1 ? 'are' : 'is'} not one. ` +
+      'A marker must be alone on its line: `-- UP` or `-- DOWN`. Move any note to its own comment line.'
+  );
+}
+
 /** The comment and quoting rules for the database this Knex instance talks to. */
 export function dialectOf(db: Knex): SqlDialect {
   const config = (db.client as { config?: { client?: unknown } }).config;
@@ -113,7 +128,8 @@ export async function migrateUp(
 
   for (const file of pending) {
     const content = readFileSync(join(migrationsDir, file), 'utf-8');
-    const { up, upLine } = parseMigration(content);
+    const { up, upLine, ambiguousMarkers } = parseMigration(content);
+    assertNoAmbiguousMarkers(file, ambiguousMarkers);
 
     if (!up) {
       throw new Error(`No UP section found in ${file}`);
@@ -158,7 +174,13 @@ export async function migrateDown(
   for (const record of toRollback) {
     const filePath = join(migrationsDir, record.name);
     const content = readFileSync(filePath, 'utf-8');
-    const { down, downLine } = parseMigration(content);
+    const { down, downLine, ambiguousMarkers } = parseMigration(content);
+    // Only a marker-like line inside DOWN (or a missing DOWN) changes what
+    // rolls back; one in UP must not block rolling back an applied file.
+    assertNoAmbiguousMarkers(
+      record.name,
+      down ? ambiguousMarkers.filter((m) => m.line >= downLine) : ambiguousMarkers
+    );
 
     if (!down) {
       throw new Error(`No DOWN section found in ${record.name}`);

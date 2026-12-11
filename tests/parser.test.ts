@@ -116,6 +116,41 @@ describe('parseMigration: byte order mark', () => {
       down: 'DROP TABLE a;',
       upLine: 2,
       downLine: 4,
+      ambiguousMarkers: [],
     });
+  });
+});
+
+describe('parseMigration: marker lines with extra text', () => {
+  it('reports a DOWN marker followed by punctuation and text', () => {
+    const content = '-- UP\nCREATE INDEX i ON t (a);\n-- DOWN: remove the index\nDROP INDEX i ON t;';
+    expect(parseMigration(content).ambiguousMarkers).toEqual([{ line: 3, marker: 'down' }]);
+  });
+
+  it('reports an UP marker followed by a parenthesis', () => {
+    const content = '-- UP (create users)\nCREATE TABLE users (id INT);\n-- DOWN\nDROP TABLE users;';
+    expect(parseMigration(content).ambiguousMarkers).toEqual([{ line: 1, marker: 'up' }]);
+  });
+
+  it('reports a worded DOWN line when the file has no real DOWN marker', () => {
+    const content = '-- UP\nCREATE TABLE a (id INT);\n-- Down the table goes\nDROP TABLE a;';
+    expect(parseMigration(content).ambiguousMarkers).toEqual([{ line: 3, marker: 'down' }]);
+  });
+
+  it('does not report a worded comment when the real marker is present', () => {
+    const content = '-- UP\n-- Down the line we may split this\nCREATE TABLE a (id INT);\n-- DOWN\nDROP TABLE a;';
+    const parsed = parseMigration(content);
+    expect(parsed.ambiguousMarkers).toEqual([]);
+    expect(parsed.up).toBe('-- Down the line we may split this\nCREATE TABLE a (id INT);');
+  });
+
+  it('does not report a word that only starts with down', () => {
+    const content = '-- UP\n-- Downstream jobs read this\nCREATE TABLE a (id INT);';
+    expect(parseMigration(content).ambiguousMarkers).toEqual([]);
+  });
+
+  it('reports the right line with CRLF endings', () => {
+    const content = '-- UP\r\nCREATE TABLE a (id INT);\r\n-- DOWN - rollback\r\nDROP TABLE a;';
+    expect(parseMigration(content).ambiguousMarkers).toEqual([{ line: 3, marker: 'down' }]);
   });
 });

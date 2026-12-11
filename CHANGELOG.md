@@ -14,12 +14,13 @@ All notable changes to this project are documented in this file.
   written, operations that rebuild the table (some version-gated by
   `--mysql-version`), MariaDB-only `IF [NOT] EXISTS` clauses that MySQL
   rejects, multi-statement migrations that MySQL cannot run atomically,
-  files with no UP or DOWN section, and statements with no `ALGORITHM=` /
-  `LOCK=` clause. Rules follow the MySQL 8.0 and 8.4 reference manual.
-  Default target is the
-  pending migrations; `--all` lints every file without a database;
+  files with no UP or DOWN section, marker lines that carry extra text, and
+  statements with no `ALGORITHM=` / `LOCK=` clause. Rules follow the MySQL
+  8.0 and 8.4 reference manual. Default target is the pending migrations;
+  `--all` lints every file without a database;
   `--format json`, `--ignore <rules>`. Exit code 1 on error-level findings,
-  2 when linting could not run. Non-MySQL clients get a "MySQL only" notice.
+  2 when linting could not run (including an unknown option). Non-MySQL
+  clients get a "MySQL only" notice.
 - `src/core/sql.ts`: a comment- and quote-aware statement splitter
   (`--`, `#` on MySQL, block comments, quoted strings and identifiers,
   PostgreSQL dollar quoting, MySQL and MariaDB executable comments), used by
@@ -28,8 +29,10 @@ All notable changes to this project are documented in this file.
   `DROP SCHEMA`, a `DELETE` after a `WITH` clause, an `ALTER TABLE ... DROP`
   inside a PostgreSQL function or `DO` body, and destructive SQL inside the
   string of a `PREPARE`, `SET`, `EXECUTE`, `DO` or `CREATE FUNCTION` /
-  `PROCEDURE` statement (dynamic SQL). If the SQL ends inside an unclosed
-  quote, the raw text of the last statement is checked too.
+  `PROCEDURE` statement (dynamic SQL, with adjacent literals joined). If the
+  SQL ends inside an unclosed quote, the raw text of the last statement is
+  checked too. On MySQL and unknown clients the SQL is also read with
+  backslash escapes off, as a server in `NO_BACKSLASH_ESCAPES` mode reads it.
 - `engines.node` set to `>=20`, matching the `commander` 14 requirement.
 
 ### Fixed
@@ -49,19 +52,27 @@ All notable changes to this project are documented in this file.
 
 ### Changed
 
-- The `-- UP` / `-- DOWN` markers must now sit on their own line (any case,
-  surrounding spaces allowed); a UTF-8 byte order mark at the start of the
-  file is ignored. Before, a comment such as `-- Downstream jobs read this`
-  ended the UP section early, so the statements after it were neither run
-  nor checked while the migration was still recorded as applied. A file
-  whose marker shares a line with other text now fails with "No UP section
-  found" instead of running.
+- The `-- UP` / `-- DOWN` markers must now sit alone on their own line (any
+  case, surrounding spaces allowed); a UTF-8 byte order mark at the start of
+  the file is ignored. Before, the UP section ended at the first `--`
+  followed by `down` anywhere in the file: a comment such as
+  `-- Downstream jobs read this`, or the same text after code or inside a
+  string, ended UP early, so the statements after it were neither run nor
+  checked while the migration was still recorded as applied.
+- A line that starts like a marker but carries more text (`-- DOWN: rollback`,
+  `-- UP (create users)`) is neither a marker nor a plain comment: read as a
+  comment, it would run the rollback SQL as part of UP. `migra up` refuses
+  such a file and names the line, `migra lint` reports it as
+  `ambiguous-section-marker`, and `migra down` refuses only when the line
+  sits in the DOWN section. Put the marker alone on its line and the note on
+  its own comment line.
 
   Upgrading: `migra` does not re-run applied migrations, so statements
-  skipped this way stay unapplied. To find affected files, look in each
-  applied migration's UP section for a line that starts with `--` followed
-  by `down` (any case) and more text. Apply the statements after that line
-  in a new migration.
+  skipped this way stay unapplied. To find affected files, search each
+  applied migration's UP section for `--` followed by optional whitespace
+  and `down` (any case) anywhere on a line, including after code or inside a
+  string. Where that text is not the real `-- DOWN` marker line, apply the
+  statements after it in a new migration.
 
 ## 2.0.0
 

@@ -91,6 +91,9 @@ program
   .option('--format <format>', 'Output format: text or json', 'text')
   .option('-a, --all', 'Lint every migration in migrationsDir (no database connection)')
   .option('--ignore <rules>', 'Comma-separated rule ids to skip')
+  // A usage error (unknown option, missing value) must not exit 1, which
+  // means error findings. Commander has already printed the message.
+  .exitOverride((err) => process.exit(err.exitCode === 0 ? 0 : 2))
   .action(async (files: string[], opts) => {
     // Exit 1 means error findings, so anything that stops the lint from
     // running at all (an unreadable migra.json, say) must exit 2.

@@ -45,6 +45,10 @@ export const RULES: Record<string, { severity: Severity; summary: string }> = {
     severity: 'error',
     summary: 'No `-- UP` section: `migra up` refuses the file',
   },
+  'ambiguous-section-marker': {
+    severity: 'error',
+    summary: 'A line such as `-- DOWN: note` looks like a marker but is not one: `migra up` and `migra down` refuse the file',
+  },
   'explicit-blocking-ddl': {
     severity: 'error',
     summary: 'ALGORITHM=COPY, LOCK=SHARED or LOCK=EXCLUSIVE asks MySQL to block writes for the whole statement',
@@ -143,6 +147,13 @@ function refusesToBlock(h: Hints): boolean {
 /** For COPY-only operations, INPLACE also makes the server refuse instead of copying. */
 function refusesToCopy(h: Hints): boolean {
   return refusesToBlock(h) || h.algorithm === 'INPLACE';
+}
+
+/** Message for explicit-blocking-ddl, naming only what the hints ask for. */
+function blockingMessage(h: Hints): string {
+  const copy = h.algorithm === 'COPY' ? ' (COPY copies it row by row)' : '';
+  const reads = h.lock === 'EXCLUSIVE' ? '; LOCK=EXCLUSIVE blocks reads too' : '';
+  return `${hintText(h)} blocks writes to the table for the whole statement${copy}${reads}. Use --ignore explicit-blocking-ddl only for a table small enough to lock.`;
 }
 
 function hintText(h: Hints): string {
@@ -249,7 +260,7 @@ function lintAlterTable(stmt: SqlStatement, clauses: string[], ctx: Ctx, emit: E
     emit(
       'explicit-blocking-ddl',
       line,
-      `${hintText(h)} blocks writes to the table for the whole statement (COPY copies it row by row). Use --ignore explicit-blocking-ddl only for a table small enough to lock.`
+      blockingMessage(h)
     );
   }
 
@@ -370,7 +381,7 @@ function lintCreateIndex(stmt: SqlStatement, flat: string, emit: Emit): void {
     emit(
       'explicit-blocking-ddl',
       stmt.line,
-      `${hintText(h)} blocks writes to the table for the whole statement. Use --ignore explicit-blocking-ddl only for a table small enough to lock.`
+      blockingMessage(h)
     );
   }
   if (m[1]?.toUpperCase() === 'FULLTEXT') {
@@ -483,6 +494,17 @@ export function lintMigration(content: string, opts: LintOptions = {}): LintFind
   const parsed = parseMigration(content);
   const findings: LintFinding[] = [];
   const ignore = new Set(opts.ignore ?? []);
+  if (!ignore.has('ambiguous-section-marker')) {
+    for (const m of parsed.ambiguousMarkers) {
+      findings.push({
+        rule: 'ambiguous-section-marker',
+        severity: RULES['ambiguous-section-marker'].severity,
+        section: m.marker,
+        line: m.line,
+        message: `This line looks like a \`-- ${m.marker.toUpperCase()}\` marker but has more text, so it is not one and \`migra\` refuses the file. Put the marker alone on its line and move the note to its own comment.`,
+      });
+    }
+  }
   if (parsed.up) {
     findings.push(...lintSql(parsed.up, 'up', parsed.upLine - 1, opts));
   } else if (!ignore.has('missing-up-section')) {

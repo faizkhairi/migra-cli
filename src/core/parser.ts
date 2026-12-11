@@ -8,6 +8,12 @@
  *
  * A marker must sit on its own line, so a comment such as
  * `-- Downstream jobs read this table` does not end the UP section.
+ *
+ * A line that looks like a marker but has more text (`-- DOWN: rollback`,
+ * `-- UP (create users)`) is reported in `ambiguousMarkers` rather than
+ * guessed at: read as a comment, it would put the rollback SQL into the UP
+ * section. It counts when the text after the word starts with punctuation,
+ * or when the file has no real marker of that kind.
  */
 
 export interface ParsedMigration {
@@ -17,10 +23,13 @@ export interface ParsedMigration {
   upLine: number;
   /** 1-based file line where the DOWN SQL starts (0 when there is no DOWN section). */
   downLine: number;
+  /** Lines that look like a marker but are not one (1-based file line, marker word). */
+  ambiguousMarkers: { line: number; marker: 'up' | 'down' }[];
 }
 
 const UP_MARKER = /^[ \t]*--[ \t]*UP[ \t\r]*$/im;
 const DOWN_MARKER = /^[ \t]*--[ \t]*DOWN[ \t\r]*$/im;
+const MARKER_LIKE = /^[ \t]*--[ \t]*(UP|DOWN)\b[ \t]*([^\r\n]*)\r?$/gim;
 
 function lineAt(content: string, offset: number): number {
   let line = 1;
@@ -56,11 +65,23 @@ export function parseMigration(input: string): ParsedMigration {
     downPart = section(content, down.index + down[0].length, content.length);
   }
 
+  const ambiguousMarkers: ParsedMigration['ambiguousMarkers'] = [];
+  for (const m of content.matchAll(MARKER_LIKE)) {
+    const rest = m[2].trim();
+    if (!rest) continue; // the real marker
+    const marker = m[1].toLowerCase() === 'up' ? 'up' : 'down';
+    const hasMarker = marker === 'up' ? up !== null : down !== null;
+    if (/^[^\w\s]/.test(rest) || !hasMarker) {
+      ambiguousMarkers.push({ line: lineAt(content, m.index ?? 0), marker });
+    }
+  }
+
   return {
     up: upPart.text,
     down: downPart.text,
     upLine: upPart.line,
     downLine: downPart.line,
+    ambiguousMarkers,
   };
 }
 
