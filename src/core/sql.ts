@@ -113,6 +113,10 @@ interface Scan {
   ends: number[];
   /** The input ended inside a quoted string or a block comment. */
   open: boolean;
+  // Offsets where an executable comment's opening marker starts, and offsets
+  // just after the marker that closes one.
+  execOpens: number[];
+  execCloses: number[];
 }
 
 export interface ScanOptions {
@@ -142,6 +146,8 @@ function scan(sql: string, dialect: SqlDialect, opts: ScanOptions = {}): Scan {
   // `*/` that closes one is blanked.
   let execDepth = 0;
   let open = false;
+  const execOpens: number[] = [];
+  const execCloses: number[] = [];
 
   const blank = (ch: string) => (ch === '\n' || ch === '\r' ? ch : ' ');
   const fill = (ch: string) => (ch === '\n' || ch === '\r' ? ch : '_');
@@ -155,6 +161,7 @@ function scan(sql: string, dialect: SqlDialect, opts: ScanOptions = {}): Scan {
       out.push('  ');
       execDepth--;
       i += 2;
+      execCloses.push(i);
       continue;
     }
 
@@ -181,6 +188,7 @@ function scan(sql: string, dialect: SqlDialect, opts: ScanOptions = {}): Scan {
         let j = markerEnd;
         while (j < n && j < markerEnd + 6 && /[0-9]/.test(sql[j])) j++;
         for (let k = i; k < j; k++) out.push(' ');
+        execOpens.push(i);
         execDepth++;
         i = j;
         continue;
@@ -268,7 +276,7 @@ function scan(sql: string, dialect: SqlDialect, opts: ScanOptions = {}): Scan {
     i++;
   }
 
-  return { masked: out.join(''), ends, open };
+  return { masked: out.join(''), ends, open, execOpens, execCloses };
 }
 
 /** Blank comments and quoted content, keeping length and line breaks. */
@@ -297,7 +305,7 @@ function segments(
   dialect: SqlDialect,
   opts: ScanOptions
 ): { masked: string; parts: Segment[] } {
-  const { masked, ends, open } = scan(sql, dialect, opts);
+  const { masked, ends, open, execOpens, execCloses } = scan(sql, dialect, opts);
   const parts: Segment[] = [];
   const bounds = [...ends, masked.length];
   let start = 0;
@@ -315,6 +323,12 @@ function segments(
     while (s < e && /\s/.test(ref[s])) s++;
     while (e > s && /\s/.test(ref[e - 1])) e--;
     if (e > s) {
+      // The masked code blanks the `/*!NNNNN` and `*/` of an executable
+      // comment: keep them when the comment starts or ends the statement.
+      const opener = execOpens.find((o) => o >= start && o < s);
+      if (opener !== undefined) s = opener;
+      const closer = execCloses.filter((c) => c > e && c <= end).pop();
+      if (closer !== undefined) e = closer;
       for (; counted < s; counted++) if (masked[counted] === '\n') line++;
       const stmt: SqlStatement = { text: sql.slice(s, e), code: masked.slice(s, e), line };
       if (last) stmt.open = true;
@@ -334,9 +348,16 @@ const COMPOUND_HEADER =
   /^CREATE\s+(?:OR\s+REPLACE\s+)?(?:DEFINER\s*=\s*\S+\s+)?(?:(?:TEMP|TEMPORARY|CONSTRAINT|AGGREGATE)\s+)?(?:TRIGGER|PROCEDURE|FUNCTION|EVENT)\b/i;
 // END IF, END LOOP, END WHILE and END REPEAT close blocks that are not
 // counted; END CASE closes a CASE statement, a bare END a CASE expression.
-// A word after `.`, `@` or `$` (NEW.end, @begin) is a name, not a block word.
-const BLOCK_WORD =
-  /(?<![.@$]\s*)\b(?:END(?:\s+(IF|LOOP|WHILE|REPEAT|CASE)\b)?|BEGIN|CASE)\b(?!\$)/gi;
+const BLOCK_WORD = /\b(?:END(?:\s+(IF|LOOP|WHILE|REPEAT|CASE)\b)?|BEGIN|CASE)\b(?!\$)/gi;
+// A word after `@` or `$`, or after a name and a dot (NEW.end, @begin), is a
+// name, not a block word. A number before the dot (`THEN 1. END`) is not a name.
+const NAME_PREFIX = /(?:[@$]|([A-Za-z0-9_$`"\]]+)\s*\.)\s*$/;
+
+function isName(code: string, at: number): boolean {
+  const m = NAME_PREFIX.exec(code.slice(Math.max(0, at - 128), at));
+  return m !== null && !(m[1] !== undefined && /^[0-9]+$/.test(m[1]));
+}
+
 // A PostgreSQL dollar-quoted body. Its semicolons never end a statement, so
 // its words and parentheses (unmasked comments and strings) are not counted.
 const DOLLAR_BODY = /(?<![A-Za-z0-9_$])\$([A-Za-z_][A-Za-z0-9_]*)?\$[\s\S]*?(?:\$\1\$|$)/g;
@@ -349,6 +370,7 @@ function openDepth(code: string, dollarQuotes: boolean): { blocks: number; paren
   const body = dollarQuotes ? code.replace(DOLLAR_BODY, ' ') : code;
   let blocks = 0;
   for (const m of body.matchAll(BLOCK_WORD)) {
+    if (isName(body, m.index)) continue;
     if (m[0].slice(0, 3).toUpperCase() !== 'END') blocks++;
     else if (!m[1] || m[1].toUpperCase() === 'CASE') blocks--;
   }

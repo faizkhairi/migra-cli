@@ -287,6 +287,27 @@ describe('executableStatements', () => {
     }
   );
 
+  it('counts the END after a number written with a trailing dot', () => {
+    const trigger =
+      'CREATE TRIGGER t BEFORE INSERT ON a FOR EACH ROW\nBEGIN\n  SET NEW.c = CASE WHEN NEW.b THEN 1. END;\nEND';
+    expect(texts(`${trigger};\nSELECT 2;`, 'mysql')).toEqual([
+      [1, trigger],
+      [5, 'SELECT 2'],
+    ]);
+  });
+
+  it('keeps the markers of a MySQL executable comment that starts or ends a statement', () => {
+    const create =
+      'CREATE TABLE t (d DATE) ENGINE=InnoDB\n/*!50100 PARTITION BY RANGE (YEAR(d)) (PARTITION p0 VALUES LESS THAN (2020)) */';
+    const set = '/*!40101 SET character_set_client = utf8 */';
+    const mid = 'CREATE TABLE u (id INT) /*!80016 ENGINE=InnoDB */ DEFAULT CHARSET=utf8mb4';
+    expect(texts(`${create};\n${set};\n${mid};`, 'mysql')).toEqual([
+      [1, create],
+      [3, set],
+      [4, mid],
+    ]);
+  });
+
   it('keeps a trigger whose header names a definer, OR REPLACE or TEMP', () => {
     for (const [header, dialect] of [
       ['CREATE OR REPLACE DEFINER = CURRENT_USER TRIGGER t BEFORE INSERT ON a FOR EACH ROW', 'mysql'],
