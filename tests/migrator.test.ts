@@ -6,6 +6,8 @@ import {
   migrateUp,
   migrateDown,
   getStatus,
+  getPendingFiles,
+  dialectOf,
   DestructiveMigrationError,
 } from '../src/core/migrator.js';
 
@@ -210,5 +212,54 @@ describe('getStatus', () => {
     expect(statuses[0].status).toBe('applied');
     expect(statuses[1].status).toBe('applied');
     expect(statuses[2].status).toBe('pending');
+  });
+});
+
+describe('safety warning line numbers', () => {
+  it('reports the line in the migration file, not in the UP section', async () => {
+    writeMigration('001_t.sql', 'CREATE TABLE t (id INTEGER);', 'SELECT 1;');
+    await migrateUp(db, TEST_DIR);
+    // better-sqlite3 runs one statement per raw() call, so the offset comes
+    // from the blank line and the comment above the single statement.
+    writeFileSync(
+      join(TEST_DIR, '002_wipe.sql'),
+      '-- UP\n\n-- clear the table\nDELETE FROM t;\n\n-- DOWN\nSELECT 1;\n',
+      'utf-8'
+    );
+    const results = await migrateUp(db, TEST_DIR, { force: true });
+    expect(results[0].warnings).toEqual(['DELETE FROM on line 4']);
+  });
+
+  it('reports DOWN warnings with their file line', async () => {
+    writeFileSync(
+      join(TEST_DIR, '001_t.sql'),
+      '-- UP\nCREATE TABLE t (id INTEGER);\n\n-- DOWN\nDROP TABLE t;\n',
+      'utf-8'
+    );
+    await migrateUp(db, TEST_DIR);
+    const results = await migrateDown(db, TEST_DIR, { force: true });
+    expect(results[0].warnings).toEqual(['DROP TABLE on line 5']);
+  });
+});
+
+describe('getPendingFiles', () => {
+  it('lists every file and creates no tracking table when none exists', async () => {
+    writeMigration('001_a.sql', 'CREATE TABLE a (id INTEGER);', 'DROP TABLE a;');
+    writeMigration('002_b.sql', 'CREATE TABLE b (id INTEGER);', 'DROP TABLE b;');
+    expect(await getPendingFiles(db, TEST_DIR)).toEqual(['001_a.sql', '002_b.sql']);
+    expect(await db.schema.hasTable('migra_migrations')).toBe(false);
+  });
+
+  it('leaves out applied migrations', async () => {
+    writeMigration('001_a.sql', 'CREATE TABLE a (id INTEGER);', 'DROP TABLE a;');
+    await migrateUp(db, TEST_DIR);
+    writeMigration('002_b.sql', 'CREATE TABLE b (id INTEGER);', 'DROP TABLE b;');
+    expect(await getPendingFiles(db, TEST_DIR)).toEqual(['002_b.sql']);
+  });
+});
+
+describe('dialectOf', () => {
+  it('reads the dialect from the Knex client', () => {
+    expect(dialectOf(db)).toBe('sqlite');
   });
 });

@@ -1,0 +1,157 @@
+import { describe, it, expect } from 'vitest';
+import {
+  splitStatements,
+  maskSql,
+  dialectForClient,
+  splitTopLevel,
+  alterTableClauses,
+} from '../src/core/sql.js';
+
+describe('splitStatements', () => {
+  it('splits on semicolons and reports the start line of each statement', () => {
+    const sql = `CREATE TABLE a (id INT);
+
+-- second one
+CREATE TABLE b (
+  id INT
+);
+SELECT 1`;
+    const stmts = splitStatements(sql);
+    expect(stmts.map((s) => s.line)).toEqual([1, 4, 7]);
+    expect(stmts[1].text).toBe('CREATE TABLE b (\n  id INT\n)');
+    expect(stmts[2].text).toBe('SELECT 1');
+  });
+
+  it('does not split on a semicolon inside a string, identifier or comment', () => {
+    const sql = `INSERT INTO t (a) VALUES ('x;y');
+SELECT \`odd;name\` FROM t; -- trailing; comment
+/* block; comment */ SELECT 2;`;
+    const stmts = splitStatements(sql, 'mysql');
+    expect(stmts).toHaveLength(3);
+    expect(stmts[2].line).toBe(3);
+    expect(stmts[2].text).toBe('SELECT 2');
+  });
+
+  it('skips statements that are only comments', () => {
+    expect(splitStatements('-- nothing here\n/* or here */;\n;')).toHaveLength(0);
+  });
+
+  it('keeps an apostrophe in a comment from opening a string', () => {
+    const sql = `-- don't forget
+DROP TABLE users;`;
+    const stmts = splitStatements(sql);
+    expect(stmts).toHaveLength(1);
+    expect(stmts[0].code).toBe('DROP TABLE users');
+    expect(stmts[0].line).toBe(2);
+  });
+
+  it('treats a doubled quote as an escaped quote', () => {
+    const stmts = splitStatements(`SELECT 'it''s; fine'; SELECT 2;`);
+    expect(stmts).toHaveLength(2);
+  });
+
+  it('handles CRLF line endings', () => {
+    const stmts = splitStatements('SELECT 1;\r\n\r\nSELECT 2;');
+    expect(stmts.map((s) => s.line)).toEqual([1, 3]);
+  });
+
+  it('masks an unterminated string to the end of the input', () => {
+    const stmts = splitStatements(`SELECT 'open; DROP TABLE x;`);
+    expect(stmts).toHaveLength(1);
+    expect(stmts[0].code).not.toMatch(/DROP/);
+  });
+});
+
+describe('maskSql dialect rules', () => {
+  it('MySQL: # starts a comment', () => {
+    expect(maskSql('# DROP TABLE x', 'mysql').trim()).toBe('');
+  });
+
+  it('PostgreSQL: # is code, not a comment', () => {
+    expect(maskSql('SELECT 1 # 2; DROP TABLE x', 'postgres')).toContain('DROP TABLE x');
+  });
+
+  it('MySQL: a double dash needs a following space to start a comment', () => {
+    expect(maskSql('SELECT 1--1', 'mysql')).toBe('SELECT 1--1');
+    expect(maskSql('SELECT 1 -- c', 'mysql')).toBe('SELECT 1     ');
+  });
+
+  it('MySQL: backslash escapes a quote inside a string', () => {
+    const stmts = splitStatements(`SELECT 'a\\'; b'; DROP TABLE x;`, 'mysql');
+    expect(stmts).toHaveLength(2);
+    expect(stmts[1].code).toBe('DROP TABLE x');
+  });
+
+  it('PostgreSQL: backslash is literal in a plain string', () => {
+    const stmts = splitStatements(`SELECT 'C:\\'; DROP TABLE x;`, 'postgres');
+    expect(stmts).toHaveLength(2);
+    expect(stmts[1].code).toBe('DROP TABLE x');
+  });
+
+  it("PostgreSQL: E'...' strings honour backslash escapes", () => {
+    const stmts = splitStatements(`SELECT E'a\\'; b'; SELECT 2;`, 'postgres');
+    expect(stmts).toHaveLength(2);
+  });
+
+  it('MySQL: keeps the body of an executable comment as code', () => {
+    const masked = maskSql('/*!40014 SET FOREIGN_KEY_CHECKS=0 */;', 'mysql');
+    expect(masked).toContain('SET FOREIGN_KEY_CHECKS=0');
+    expect(masked).not.toContain('/*!');
+    expect(masked).not.toContain('*/');
+  });
+
+  it('PostgreSQL: does not split inside a dollar-quoted body, but keeps it as code', () => {
+    const sql = `DO $body$
+BEGIN DELETE FROM t; END;
+$body$;
+SELECT 2;`;
+    const stmts = splitStatements(sql, 'postgres');
+    expect(stmts).toHaveLength(2);
+    expect(stmts[0].code).toMatch(/DELETE FROM t;/);
+    expect(stmts[1].line).toBe(4);
+  });
+
+  it('MySQL: a dollar sign is not a quote', () => {
+    expect(splitStatements('SELECT $$; SELECT 2;', 'mysql')).toHaveLength(2);
+  });
+
+  it('PostgreSQL nests block comments, MySQL does not', () => {
+    expect(maskSql('/* a /* b */ DROP TABLE x */', 'postgres').trim()).toBe('');
+    expect(maskSql('/* a /* b */ DROP TABLE x */', 'mysql')).toContain('DROP TABLE x');
+  });
+
+  it('keeps masked text the same length as the input', () => {
+    const sql = `SELECT 'a' -- c\n/* d */ "e" \`f\` # g`;
+    for (const d of ['mysql', 'postgres', 'sqlite', 'generic'] as const) {
+      expect(maskSql(sql, d)).toHaveLength(sql.length);
+    }
+  });
+});
+
+describe('dialectForClient', () => {
+  it('maps Knex client names', () => {
+    expect(dialectForClient('mysql2')).toBe('mysql');
+    expect(dialectForClient('mysql')).toBe('mysql');
+    expect(dialectForClient('pg')).toBe('postgres');
+    expect(dialectForClient('better-sqlite3')).toBe('sqlite');
+    expect(dialectForClient('oracledb')).toBe('generic');
+    expect(dialectForClient(undefined)).toBe('generic');
+  });
+});
+
+describe('splitTopLevel and alterTableClauses', () => {
+  it('splits on commas outside parentheses only', () => {
+    expect(splitTopLevel('ADD c DECIMAL(10,2), DROP d')).toEqual([
+      'ADD c DECIMAL(10,2)',
+      'DROP d',
+    ]);
+  });
+
+  it('returns the clause list of an ALTER TABLE', () => {
+    expect(alterTableClauses('ALTER TABLE `t` ADD a INT,\n  ALGORITHM=INSTANT')).toEqual([
+      'ADD a INT',
+      'ALGORITHM=INSTANT',
+    ]);
+    expect(alterTableClauses('CREATE TABLE t (id INT)')).toBeNull();
+  });
+});
