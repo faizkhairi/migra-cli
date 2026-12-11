@@ -9,11 +9,17 @@
  * A marker must sit on its own line, so a comment such as
  * `-- Downstream jobs read this table` does not end the UP section.
  *
- * A line that looks like a marker but has more text (`-- DOWN: rollback`,
- * `-- UP (create users)`) is reported in `ambiguousMarkers` rather than
- * guessed at: read as a comment, it would put the rollback SQL into the UP
- * section. It counts when the text after the word starts with punctuation,
- * or when the file has no real marker of that kind.
+ * A line with `--`, optional spaces and the word UP or DOWN that is not a
+ * real marker is reported in `ambiguousMarkers` rather than guessed at
+ * (`-- DOWN: rollback`, `--- DOWN`, `CREATE TABLE t (id INT); -- DOWN`):
+ * read as a comment, it could put the rollback SQL into the UP section.
+ * Such a line counts when nothing follows the word, when punctuation
+ * follows it (`-- DOWN: note`, but not a compound word such as
+ * `-- Up-to-date`), or when the file has no real marker of that kind. A
+ * worded comment such as `-- Down the line we may split this` is left alone
+ * when the real marker is present, and so is anything above the first real
+ * marker, which belongs to neither section. The check is textual: a line
+ * inside a block comment or a string counts too.
  */
 
 export interface ParsedMigration {
@@ -29,7 +35,8 @@ export interface ParsedMigration {
 
 const UP_MARKER = /^[ \t]*--[ \t]*UP[ \t\r]*$/im;
 const DOWN_MARKER = /^[ \t]*--[ \t]*DOWN[ \t\r]*$/im;
-const MARKER_LIKE = /^[ \t]*--[ \t]*(UP|DOWN)\b[ \t]*([^\r\n]*)\r?$/gim;
+// `--`, any spaces but a line break (no-break space included), then the word.
+const MARKER_LIKE = /--[^\S\r\n]*(UP|DOWN)\b([^\r\n]*)/gi;
 
 function lineAt(content: string, offset: number): number {
   let line = 1;
@@ -62,18 +69,26 @@ export function parseMigration(input: string): ParsedMigration {
     upPart = section(content, start, end);
   }
   if (down) {
-    downPart = section(content, down.index + down[0].length, content.length);
+    // A file written DOWN first: DOWN ends where UP starts.
+    const end = up && up.index > down.index ? up.index : content.length;
+    downPart = section(content, down.index + down[0].length, end);
   }
 
+  const upMarkerLine = up ? lineAt(content, up.index) : 0;
+  const downMarkerLine = down ? lineAt(content, down.index) : 0;
+  // With both markers present, text above the first one is in no section.
+  const firstMarker = up && down ? Math.min(up.index, down.index) : 0;
   const ambiguousMarkers: ParsedMigration['ambiguousMarkers'] = [];
   for (const m of content.matchAll(MARKER_LIKE)) {
-    const rest = m[2].trim();
-    if (!rest) continue; // the real marker
+    const at = m.index ?? 0;
+    if (at < firstMarker) continue;
     const marker = m[1].toLowerCase() === 'up' ? 'up' : 'down';
-    const hasMarker = marker === 'up' ? up !== null : down !== null;
-    if (/^[^\w\s]/.test(rest) || !hasMarker) {
-      ambiguousMarkers.push({ line: lineAt(content, m.index ?? 0), marker });
-    }
+    const line = lineAt(content, at);
+    const rest = m[2].trim();
+    const realLine = marker === 'up' ? upMarkerLine : downMarkerLine;
+    if (!rest && line === realLine) continue; // the real marker
+    const punctuation = /^[^\w\s]/.test(rest) && !/^[-'’][A-Za-z]/.test(m[2]);
+    if (!rest || punctuation || realLine === 0) ambiguousMarkers.push({ line, marker });
   }
 
   return {

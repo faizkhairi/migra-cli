@@ -88,10 +88,11 @@ Two cases look inside strings, because the server may run that text too:
   last statement is scanned as well, so a `DROP` after it is not hidden.
 - On MySQL and unknown clients the file is also read with backslash escapes
   off, because a server in `NO_BACKSLASH_ESCAPES` mode ends `'C:\'` at its
-  second quote and runs what follows. A warning from either reading counts.
-  The cost is a possible false alarm: with escapes on, `'it\'s'` is one
-  string, but the second reading ends it early and may flag a destructive
-  keyword later in the same statement's text.
+  second quote and runs what follows. A statement that only exists in that
+  reading (it starts inside a string of the default reading) is checked
+  too. Ordinary data such as `'Can\'t log in'` does not trigger it; a false
+  alarm needs a semicolon inside such a string followed by a destructive
+  statement, as in `'it\'s; DROP TABLE x is bad'`.
 
 The scan cannot see SQL built at run time any other way (string
 concatenation in a stored procedure, a `CALL` to a routine that drops
@@ -135,7 +136,7 @@ list), and 0 otherwise.
 | Rule | Level | Flags |
 |---|---|---|
 | `missing-up-section` | error | no line that is only `-- UP`: `migra up` refuses the file, and nothing in it is linted |
-| `ambiguous-section-marker` | error | a line that starts like a marker but has more text (`-- DOWN: rollback`): `migra up` refuses the file rather than guess where UP ends |
+| `ambiguous-section-marker` | error | a line that looks like a marker but is not one (`-- DOWN: rollback`, `--- DOWN`; see Migration File Format): `migra up` refuses the file rather than guess where UP ends |
 | `mysql-unsupported-if-exists` | error | `ADD COLUMN IF NOT EXISTS`, `DROP COLUMN IF EXISTS`, `CREATE INDEX IF NOT EXISTS`, `DROP INDEX IF EXISTS` and similar: MariaDB syntax that MySQL rejects |
 | `explicit-blocking-ddl` | error | `ALGORITHM=COPY`, `LOCK=SHARED` or `LOCK=EXCLUSIVE` named on `ALTER TABLE` / `CREATE INDEX`: writes are blocked for the whole statement |
 | `blocking-drop-primary-key` | error | `DROP PRIMARY KEY` without `ADD PRIMARY KEY` in the same statement (COPY only) |
@@ -228,11 +229,23 @@ Templates: `create-table`, `add-column`, `add-index`, `add-foreign-key`, `blank`
 
 Each marker must be a line of its own (`-- UP`, `-- DOWN`, any case,
 surrounding spaces allowed), so a comment such as `-- Downstream jobs read
-this` is just a comment. A line that starts like a marker but has more text
-(`-- DOWN: rollback`, `-- UP (create users)`) is refused rather than guessed
-at, because reading it as a comment would run the rollback SQL as part of UP:
-put the marker alone on its line and the note on its own comment line. A
-UTF-8 byte order mark at the start of the file is ignored.
+this` is just a comment.
+
+A line that looks like a marker but is not one is refused rather than
+guessed at, because reading it as a comment could run the rollback SQL as
+part of UP. That covers punctuation after the word (`-- DOWN: rollback`,
+`-- UP (create users)`), other spellings (`--- DOWN`, `-- ---- DOWN ----`,
+`CREATE TABLE t (id INT); -- DOWN`), a second marker of the same kind, and
+any `-- down ...` text when the file has no real `-- DOWN` (the same for UP).
+A worded comment such as `-- Down the line we may split this` is fine when
+the real marker is there, and so is anything above the first marker. The
+check reads lines as text, so a marker-like line inside a block comment or
+a string counts too. `migra up` refuses such a file and names the line;
+`migra down` refuses only when the line sits in the DOWN section. Put the
+marker alone on its line and any note on a comment line of its own.
+
+A UTF-8 byte order mark at the start of the file is ignored. A file may put
+DOWN before UP; each section ends where the other begins.
 
 ```sql
 -- UP

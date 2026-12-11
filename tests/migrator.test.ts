@@ -300,4 +300,27 @@ describe('marker lines with extra text', () => {
     await expect(migrateDown(db, TEST_DIR, { force: true })).rejects.toThrow(/line 4 looks like/);
     expect(await db.schema.hasTable('a')).toBe(true);
   });
+
+  it('refuses a three-dash DOWN whose rollback the destructive guard would not catch', async () => {
+    writeFileSync(
+      join(TEST_DIR, '001_index.sql'),
+      '-- UP\nCREATE TABLE a (id INTEGER);\nCREATE INDEX i ON a (id);\n--- DOWN\nDROP INDEX i;\n',
+      'utf-8'
+    );
+    await expect(migrateUp(db, TEST_DIR)).rejects.toThrow(/line 4 looks like a section marker/);
+    expect(await db.schema.hasTable('a')).toBe(false);
+  });
+});
+
+describe('a file written DOWN first', () => {
+  it('rolls back only the DOWN statements', async () => {
+    writeFileSync(
+      join(TEST_DIR, '001_a.sql'),
+      '-- DOWN\nDROP TABLE a;\n-- UP\nCREATE TABLE a (id INTEGER);\n',
+      'utf-8'
+    );
+    await migrateUp(db, TEST_DIR);
+    await migrateDown(db, TEST_DIR, { force: true });
+    expect(await db.schema.hasTable('a')).toBe(false);
+  });
 });

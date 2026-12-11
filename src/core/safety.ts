@@ -6,16 +6,19 @@
  * and a statement split over several lines still does. Each statement
  * yields at most one warning.
  *
- * Two cases look past the blanking, because the server may run the text:
+ * Three cases look past the blanking, because the server may run the text:
  * - a string literal in a statement that can execute it as SQL (PREPARE,
  *   SET, EXECUTE, DO, CREATE FUNCTION/PROCEDURE), e.g.
  *   `PREPARE s FROM 'DROP TABLE t'`, is checked as SQL itself;
  * - when the input ends inside an unclosed quote or comment (a lexer and
  *   server that disagree about escapes), the last statement's raw text is
- *   checked too.
+ *   checked too;
+ * - for dialects that read backslash escapes, a statement that only exists
+ *   when escapes are off (MySQL's NO_BACKSLASH_ESCAPES) is checked as well.
  */
 
 import {
+  maskSql,
   splitStatements,
   splitTopLevel,
   squash,
@@ -139,35 +142,38 @@ function statementLabel(
   return null;
 }
 
-function scanWarnings(
-  sql: string,
-  dialect: SqlDialect,
-  offset: number,
-  scan: ScanOptions
-): SafetyWarning[] {
-  const warnings: SafetyWarning[] = [];
-  for (const stmt of splitStatements(sql, dialect, scan)) {
-    const label = statementLabel(stmt, dialect, scan);
-    if (label) warnings.push({ label, line: stmt.line + offset });
-  }
-  return warnings;
-}
+const ESCAPES_OFF: ScanOptions = { backslashEscapes: false };
 
 export function checkSafety(sql: string, opts: SafetyOptions = {}): SafetyWarning[] {
   const offset = opts.lineOffset ?? 0;
   const dialect = opts.dialect ?? 'generic';
-  const warnings = scanWarnings(sql, dialect, offset, {});
+  const warnings: SafetyWarning[] = [];
+  for (const stmt of splitStatements(sql, dialect)) {
+    const label = statementLabel(stmt, dialect, {});
+    if (label) warnings.push({ label, line: stmt.line + offset });
+  }
   if (!usesBackslashEscapes(dialect)) return warnings;
 
-  // With NO_BACKSLASH_ESCAPES set, MySQL reads 'C:\' as a whole string, so
-  // a statement hidden inside it under the default reading runs. Read the
-  // file both ways and keep every statement either reading flags.
-  const seen = new Set(warnings.map((w) => w.line));
-  for (const w of scanWarnings(sql, dialect, offset, { backslashEscapes: false })) {
-    if (!seen.has(w.line)) {
-      warnings.push(w);
-      seen.add(w.line);
-    }
+  // With NO_BACKSLASH_ESCAPES set, MySQL ends 'C:\' at its second quote, so
+  // text the default reading takes as part of a string can be a statement
+  // that runs. Read the SQL again with escapes off and check each statement
+  // that starts inside a string or comment of the default reading. One that
+  // starts in code was already checked; re-reading its data as code would
+  // only raise false alarms. Its open-quote fallback is skipped too: under
+  // this reading an unclosed quote is a syntax error, so nothing after it runs.
+  const masked = maskSql(sql, dialect);
+  const seen = new Set(warnings.map((w) => `${w.line}:${w.label}`));
+  let cursor = 0;
+  for (const stmt of splitStatements(sql, dialect, ESCAPES_OFF)) {
+    const start = sql.indexOf(stmt.text, cursor);
+    cursor = start + stmt.text.length;
+    if (masked[start] === sql[start]) continue;
+    const label = statementLabel({ ...stmt, open: false }, dialect, ESCAPES_OFF);
+    if (!label) continue;
+    const key = `${stmt.line + offset}:${label}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    warnings.push({ label, line: stmt.line + offset });
   }
   return warnings.sort((a, b) => a.line - b.line);
 }

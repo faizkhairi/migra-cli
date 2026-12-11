@@ -59,20 +59,28 @@ All notable changes to this project are documented in this file.
   `-- Downstream jobs read this`, or the same text after code or inside a
   string, ended UP early, so the statements after it were neither run nor
   checked while the migration was still recorded as applied.
-- A line that starts like a marker but carries more text (`-- DOWN: rollback`,
-  `-- UP (create users)`) is neither a marker nor a plain comment: read as a
-  comment, it would run the rollback SQL as part of UP. `migra up` refuses
-  such a file and names the line, `migra lint` reports it as
-  `ambiguous-section-marker`, and `migra down` refuses only when the line
-  sits in the DOWN section. Put the marker alone on its line and the note on
-  its own comment line.
 
   Upgrading: `migra` does not re-run applied migrations, so statements
   skipped this way stay unapplied. To find affected files, search each
   applied migration's UP section for `--` followed by optional whitespace
   and `down` (any case) anywhere on a line, including after code or inside a
-  string. Where that text is not the real `-- DOWN` marker line, apply the
-  statements after it in a new migration.
+  string. If that text was a comment, code or data, the statements after it
+  (up to the real `-- DOWN` line) never ran: apply them in a new migration.
+  If it was meant as the DOWN marker (`-- DOWN: note`, `--- DOWN`), the
+  statements after it are rollback SQL: do not apply them, and fix the
+  marker line instead (see the next item).
+- A line that looks like a marker but is not one is neither a marker nor a
+  plain comment, because read as a comment it could run the rollback SQL as
+  part of UP. That covers punctuation after the word (`-- DOWN: rollback`,
+  `-- UP (create users)`), other spellings (`--- DOWN`, `-- ---- DOWN ----`,
+  `SELECT 1; -- DOWN`), a second marker of the same kind, and any `-- down`
+  text in a file with no real DOWN marker (the same for UP). Worded comments
+  such as `-- Down the line` are fine when the real marker is present, and
+  text above the first marker is ignored. `migra up` refuses such a file and
+  names the line, `migra lint` reports it as `ambiguous-section-marker`, and
+  `migra down` refuses only when the line sits in the DOWN section.
+- A file that puts DOWN before UP now ends DOWN where UP starts. Before,
+  DOWN ran to the end of the file, so a rollback also re-ran the UP SQL.
 
 ## 2.0.0
 
