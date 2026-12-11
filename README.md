@@ -58,8 +58,8 @@ migra down
 ### Destructive migration safety
 
 Before running a migration, `migra` scans its SQL for destructive statements
-(`DROP TABLE`, `DROP COLUMN`, `TRUNCATE`, `DELETE FROM`, `ALTER TABLE ... DROP`).
-If any are found:
+(`DROP DATABASE`/`DROP SCHEMA`, `DROP TABLE`, `DROP COLUMN`, `TRUNCATE`,
+`DELETE FROM`, `ALTER TABLE ... DROP`). If any are found:
 
 - In a TTY, you'll be asked to confirm before it runs.
 - Outside a TTY (CI, scripts) it is refused and the process exits non-zero.
@@ -73,8 +73,22 @@ The scan works per statement and ignores comments (`--`, `/* */`, and `#` on
 MySQL) and the content of quoted strings, so `-- DROP TABLE users` in a note
 does not trigger it, while a `DROP` and `TABLE` split over two lines does.
 Each statement gives at most one warning, and line numbers point into the
-migration file. MySQL executable comments (`/*!50001 ... */`) are scanned as
-code, because MySQL runs them. The `DELIMITER` command is not supported: it
+migration file. MySQL executable comments (`/*!50001 ... */`) and MariaDB
+ones (`/*M!100100 ... */`) are scanned as code, because the server runs them.
+
+Two cases look inside strings, because the server may run that text too:
+
+- A string in a statement that can execute it as SQL (`PREPARE`, `SET`,
+  `EXECUTE`, `DO`, `CREATE FUNCTION`/`PROCEDURE`) is scanned as SQL, so
+  `SET @s = 'DROP TABLE t'; PREPARE st FROM @s;` is caught. A string in an
+  `INSERT` or `UPDATE` is data and is not.
+- If the SQL ends inside an unclosed quote or comment (for example a
+  backslash escape that the server does not honour), the raw text of that
+  last statement is scanned as well, so a `DROP` after it is not hidden.
+
+The scan cannot see SQL built at run time any other way (string
+concatenation in a stored procedure, a `CALL` to a routine that drops
+something). The `DELIMITER` command is not supported: it
 belongs to the mysql command-line client, not to the server, so a file that
 needs it does not run through `migra` in any case, and the scanner splits
 such a file on the inner semicolons.
@@ -98,7 +112,7 @@ when targeting MySQL.
 ```bash
 migra lint                         # pending migrations (reads the tracking table, read-only)
 migra lint --all                   # every file in migrationsDir, no database needed
-migra lint migrations/2026*.sql    # specific files, migra.json optional
+migra lint migrations/2026*.sql    # specific files (your shell expands the glob)
 migra lint --all --mysql-version 8.0.35 --format json
 ```
 
@@ -107,36 +121,55 @@ checks it against the MySQL 8.0 and 8.4 reference manual ("Online DDL
 Operations", the ALTER TABLE, CREATE INDEX and DROP INDEX grammar, and
 "Statements That Cause an Implicit Commit"). Both the `UP` and `DOWN`
 sections are checked. The exit code is 1 when any `error` finding remains,
-2 when linting could not run (bad option, missing file, no database for the
-pending list), and 0 otherwise.
+2 when linting could not run (bad option, missing file, a directory instead
+of a file, files given together with `--all`, no database for the pending
+list), and 0 otherwise.
 
 | Rule | Level | Flags |
 |---|---|---|
+| `missing-up-section` | error | no line that is only `-- UP`: `migra up` refuses the file, and nothing in it is linted |
 | `mysql-unsupported-if-exists` | error | `ADD COLUMN IF NOT EXISTS`, `DROP COLUMN IF EXISTS`, `CREATE INDEX IF NOT EXISTS`, `DROP INDEX IF EXISTS` and similar: MariaDB syntax that MySQL rejects |
+| `explicit-blocking-ddl` | error | `ALGORITHM=COPY`, `LOCK=SHARED` or `LOCK=EXCLUSIVE` named on `ALTER TABLE` / `CREATE INDEX`: writes are blocked for the whole statement |
 | `blocking-drop-primary-key` | error | `DROP PRIMARY KEY` without `ADD PRIMARY KEY` in the same statement (COPY only) |
 | `blocking-add-foreign-key` | error | `ADD FOREIGN KEY` while `foreign_key_checks` is on (COPY only); a preceding `SET foreign_key_checks = 0` clears it |
 | `blocking-convert-charset` | error | `CONVERT TO CHARACTER SET` (rebuilds, no concurrent DML) |
 | `blocking-fulltext-index` | error | adding a `FULLTEXT` index (no concurrent DML) |
 | `blocking-auto-increment-column` | error | adding an `AUTO_INCREMENT` column (no concurrent DML) |
 | `column-definition-change` | warning | `MODIFY` / `CHANGE`: a type change copies the table, a NULL/NOT NULL change rebuilds it |
-| `table-rebuild` | warning | `ADD PRIMARY KEY`, `ROW_FORMAT`, `FORCE`, `ENGINE=`; `ADD COLUMN` before 8.0.12; `ADD COLUMN ... FIRST/AFTER` and `DROP COLUMN` before 8.0.29 |
+| `table-rebuild` | warning | `ADD PRIMARY KEY`, `ROW_FORMAT`, `FORCE`, `ENGINE=`; `ADD COLUMN` before 8.0.12; `ADD COLUMN ... FIRST/AFTER` and `DROP COLUMN` before 8.0.29; `ADD COLUMN` / `DROP COLUMN` with `ALGORITHM=INPLACE` on any version |
 | `non-atomic-ddl` | warning | a section with more than one statement where at least one is DDL: MySQL commits at each DDL statement |
+| `missing-down-section` | warning | no line that is only `-- DOWN`: `migra down` cannot roll the migration back |
 | `no-algorithm-lock` | info | `ALTER TABLE` / `CREATE INDEX` without `ALGORITHM=` or `LOCK=` |
 
-Naming the algorithm turns a silent fallback into an error: with
-`ALGORITHM=INSTANT` or `LOCK=NONE` the server refuses an operation it cannot
-run that way instead of blocking writes, so the blocking and rebuild rules
-stay quiet for that statement (`ALGORITHM=INPLACE` also quiets the COPY-only
-ones). `ALGORITHM=COPY` never quiets anything.
+Naming the algorithm turns a silent fallback into an error at run time:
+with `ALGORITHM=INSTANT` or `LOCK=NONE` the server refuses an operation it
+cannot run that way instead of blocking writes (`ALGORITHM=INPLACE` does the
+same for the COPY-only operations). When the operation is one the server is
+certain to refuse that way (for example `DROP PRIMARY KEY, ALGORITHM=INPLACE`
+or `CONVERT TO CHARACTER SET ..., LOCK=NONE`), its rule still fires as an
+error whose message starts with "MySQL refuses this statement as written",
+because the migration would fail. For `MODIFY`/`CHANGE`, where only the live
+schema tells whether the server would refuse, the warning goes quiet.
+`ALGORITHM=DEFAULT` and `LOCK=DEFAULT` count as not naming one.
+
+Not covered (no rule yet): adding a `STORED` generated column (COPY),
+`ORDER BY` (rebuild), and anything that depends on the live schema, such as
+whether `MODIFY` really changes the type. `non-atomic-ddl` also fires on a
+`CREATE TABLE` followed by seed `INSERT`s, which is a real risk (a failed
+insert leaves the table behind and the migration unrecorded) but often an
+accepted one: `--ignore non-atomic-ddl` if so.
 
 Options:
 
 - `--mysql-version <x.y.z>`: target server version for the version-gated
   rules (default `8.0.0`, the most conservative; set your real version).
-- `--format text|json`: JSON output lists every finding with file, line,
-  section, rule, severity and message.
-- `--ignore <rule,rule>`: skip rules, e.g. an intentional `ALGORITHM=COPY`
-  on a small table.
+- `--format text|json`: JSON output is always
+  `{ mysqlVersion, files, findings, summary: { errors, warnings, info } }`,
+  each finding with file, line, section, rule, severity and message. The
+  MySQL-only notice adds `client`, `mysqlOnly` and `message`. When linting
+  cannot run, the output is `{ "error": "..." }` and the exit code is 2.
+- `--ignore <rule,rule>`: skip rules, e.g. `explicit-blocking-ddl` for an
+  intentional `ALGORITHM=COPY` on a small table.
 - `--all`: lint every migration file without connecting to the database.
 
 With a `pg` or `better-sqlite3` client in `migra.json`, `migra lint` prints
@@ -184,6 +217,11 @@ Templates: `create-table`, `add-column`, `add-index`, `add-foreign-key`, `blank`
 
 ## Migration File Format
 
+Each marker must be a line of its own (`-- UP`, `-- DOWN`, any case,
+surrounding spaces allowed), so a comment such as `-- Downstream jobs read
+this` is just a comment. A UTF-8 byte order mark at the start of the file is
+ignored.
+
 ```sql
 -- UP
 CREATE TABLE users (
@@ -225,6 +263,7 @@ migra-cli/
     ├── safety.test.ts        # Safety check tests
     ├── sql.test.ts           # Statement splitter tests
     ├── lint.test.ts          # MySQL lint rule tests
+    ├── lint-command.test.ts  # migra lint exit codes and output
     └── migrator.test.ts      # Full migration lifecycle (SQLite in-memory)
 ```
 

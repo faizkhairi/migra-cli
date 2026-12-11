@@ -13,7 +13,7 @@
  */
 
 import { parseMigration } from './parser.js';
-import { alterTableClauses, splitStatements, squash, type SqlStatement } from './sql.js';
+import { alterTableClauses, splitStatements, splitTopLevel, squash, type SqlStatement } from './sql.js';
 
 export type Severity = 'error' | 'warning' | 'info';
 export type Section = 'up' | 'down';
@@ -40,6 +40,14 @@ export const RULES: Record<string, { severity: Severity; summary: string }> = {
   'mysql-unsupported-if-exists': {
     severity: 'error',
     summary: 'IF [NOT] EXISTS on a column or index clause is MariaDB syntax; MySQL rejects it',
+  },
+  'missing-up-section': {
+    severity: 'error',
+    summary: 'No `-- UP` section: `migra up` refuses the file',
+  },
+  'explicit-blocking-ddl': {
+    severity: 'error',
+    summary: 'ALGORITHM=COPY, LOCK=SHARED or LOCK=EXCLUSIVE asks MySQL to block writes for the whole statement',
   },
   'blocking-drop-primary-key': {
     severity: 'error',
@@ -72,6 +80,10 @@ export const RULES: Record<string, { severity: Severity; summary: string }> = {
   'non-atomic-ddl': {
     severity: 'warning',
     summary: 'MySQL commits at every DDL statement, so a multi-statement migration is not atomic',
+  },
+  'missing-down-section': {
+    severity: 'warning',
+    summary: 'No `-- DOWN` section: `migra down` cannot roll the migration back',
   },
   'no-algorithm-lock': {
     severity: 'info',
@@ -113,6 +125,16 @@ function hintsOf(flat: string): Hints {
   };
 }
 
+/** ALGORITHM=DEFAULT and LOCK=DEFAULT are the same as leaving the clause out. */
+function named(h: Hints): boolean {
+  return (h.algorithm !== null && h.algorithm !== 'DEFAULT') || (h.lock !== null && h.lock !== 'DEFAULT');
+}
+
+/** The statement itself asks for writes to be blocked. */
+function explicitBlock(h: Hints): boolean {
+  return h.algorithm === 'COPY' || h.lock === 'SHARED' || h.lock === 'EXCLUSIVE';
+}
+
 /** The server refuses instead of blocking writes (manual: LOCK=NONE errors if unsupported). */
 function refusesToBlock(h: Hints): boolean {
   return h.algorithm === 'INSTANT' || h.lock === 'NONE';
@@ -121,6 +143,13 @@ function refusesToBlock(h: Hints): boolean {
 /** For COPY-only operations, INPLACE also makes the server refuse instead of copying. */
 function refusesToCopy(h: Hints): boolean {
   return refusesToBlock(h) || h.algorithm === 'INPLACE';
+}
+
+function hintText(h: Hints): string {
+  const parts: string[] = [];
+  if (h.algorithm) parts.push(`ALGORITHM=${h.algorithm}`);
+  if (h.lock) parts.push(`LOCK=${h.lock}`);
+  return parts.join(', ');
 }
 
 const ADD_NON_COLUMN =
@@ -138,6 +167,27 @@ interface Ctx {
 }
 
 type Emit = (rule: string, line: number, message: string) => void;
+
+/**
+ * Emit a lock-hazard rule in the state the statement's hints put it in:
+ * refused by the server (it fails, so the migration fails), explicitly
+ * blocking (reported once by explicit-blocking-ddl), or silently blocking.
+ */
+function hazard(
+  emit: Emit,
+  rule: string,
+  line: number,
+  h: Hints,
+  refused: boolean,
+  blocking: string,
+  refusal: string
+): void {
+  if (refused) {
+    emit(rule, line, `MySQL refuses this statement as written (${hintText(h)}): ${refusal}`);
+  } else if (!explicitBlock(h)) {
+    emit(rule, line, blocking);
+  }
+}
 
 function lintAlterTable(stmt: SqlStatement, clauses: string[], ctx: Ctx, emit: Emit): void {
   const flat = squash(stmt.code);
@@ -168,7 +218,10 @@ function lintAlterTable(stmt: SqlStatement, clauses: string[], ctx: Ctx, emit: E
       // secondary index, check constraint, partition: in place, no rebuild
     } else if (/^ADD\b/i.test(clause)) {
       addCol = true;
-      if (/\b(?:FIRST|AFTER)\b/i.test(clause)) addColPositioned = true;
+      // The position comes last, after the column name and definition; a
+      // column named `first` or `after` is not a position.
+      const definition = clause.replace(/^ADD (?:COLUMN )?\S+ ?/i, '');
+      if (/\b(?:FIRST|AFTER \S+)$/i.test(definition)) addColPositioned = true;
       if (/\bAUTO_INCREMENT\b/i.test(clause)) autoInc = true;
     } else if (/^DROP PRIMARY KEY\b/i.test(clause)) dropPk = true;
     else if (DROP_NON_COLUMN.test(clause)) {
@@ -192,47 +245,75 @@ function lintAlterTable(stmt: SqlStatement, clauses: string[], ctx: Ctx, emit: E
     );
   }
 
-  if (dropPk && !addPk && !refusesToCopy(h)) {
+  if (explicitBlock(h)) {
     emit(
+      'explicit-blocking-ddl',
+      line,
+      `${hintText(h)} blocks writes to the table for the whole statement (COPY copies it row by row). Use --ignore explicit-blocking-ddl only for a table small enough to lock.`
+    );
+  }
+
+  if (dropPk && !addPk) {
+    hazard(
+      emit,
       'blocking-drop-primary-key',
       line,
-      'DROP PRIMARY KEY without ADD PRIMARY KEY in the same statement is supported only with ALGORITHM=COPY, which blocks writes for the whole copy. Add the new primary key in the same ALTER TABLE.'
+      h,
+      refusesToCopy(h),
+      'DROP PRIMARY KEY without ADD PRIMARY KEY in the same statement is supported only with ALGORITHM=COPY, which blocks writes for the whole copy. Add the new primary key in the same ALTER TABLE.',
+      'DROP PRIMARY KEY without ADD PRIMARY KEY runs only with ALGORITHM=COPY. Add the new primary key in the same ALTER TABLE.'
     );
   }
 
-  if (fk && !ctx.fkChecksOff && !refusesToCopy(h)) {
-    emit(
+  if (fk && !ctx.fkChecksOff) {
+    hazard(
+      emit,
       'blocking-add-foreign-key',
       line,
-      'ADD FOREIGN KEY with foreign_key_checks on is supported only with ALGORITHM=COPY, which blocks writes. Run SET foreign_key_checks = 0 before it (INPLACE is then supported) if the data is known to be consistent.'
+      h,
+      refusesToCopy(h),
+      'ADD FOREIGN KEY with foreign_key_checks on is supported only with ALGORITHM=COPY, which blocks writes. Run SET foreign_key_checks = 0 before it (INPLACE is then supported) if the data is known to be consistent.',
+      'ADD FOREIGN KEY with foreign_key_checks on runs only with ALGORITHM=COPY. Run SET foreign_key_checks = 0 before it if the data is known to be consistent.'
     );
   }
 
-  if (convert && !refusesToBlock(h)) {
-    emit(
+  if (convert) {
+    hazard(
+      emit,
       'blocking-convert-charset',
       line,
-      'CONVERT TO CHARACTER SET rebuilds the table when the encoding changes and does not permit concurrent DML.'
+      h,
+      refusesToBlock(h),
+      'CONVERT TO CHARACTER SET rebuilds the table when the encoding changes and does not permit concurrent DML.',
+      'CONVERT TO CHARACTER SET does not permit concurrent DML and has no INSTANT algorithm.'
     );
   }
 
-  if (fulltext && !refusesToBlock(h)) {
-    emit(
+  if (fulltext) {
+    hazard(
+      emit,
       'blocking-fulltext-index',
       line,
-      'Adding a FULLTEXT index does not permit concurrent DML; the first one also rebuilds the table unless it has an FTS_DOC_ID column.'
+      h,
+      refusesToBlock(h),
+      'Adding a FULLTEXT index does not permit concurrent DML; the first one also rebuilds the table unless it has an FTS_DOC_ID column.',
+      'adding a FULLTEXT index does not permit concurrent DML and has no INSTANT algorithm.'
     );
   }
 
-  if (autoInc && !refusesToBlock(h)) {
-    emit(
+  if (autoInc) {
+    hazard(
+      emit,
       'blocking-auto-increment-column',
       line,
-      'Adding an AUTO_INCREMENT column does not permit concurrent DML and reorganizes the table (at least ALGORITHM=INPLACE, LOCK=SHARED).'
+      h,
+      refusesToBlock(h),
+      'Adding an AUTO_INCREMENT column does not permit concurrent DML and reorganizes the table (at least ALGORITHM=INPLACE, LOCK=SHARED).',
+      'adding an AUTO_INCREMENT column does not permit concurrent DML and needs at least ALGORITHM=INPLACE, LOCK=SHARED.'
     );
   }
 
-  if (modify && !refusesToCopy(h)) {
+  if (modify && !refusesToCopy(h) && !explicitBlock(h)) {
     emit(
       'column-definition-change',
       line,
@@ -240,24 +321,32 @@ function lintAlterTable(stmt: SqlStatement, clauses: string[], ctx: Ctx, emit: E
     );
   }
 
-  if (h.algorithm !== 'INSTANT') {
+  // An explicit COPY is already reported, and INSTANT never rebuilds.
+  if (h.algorithm !== 'INSTANT' && h.algorithm !== 'COPY') {
+    const inplace = h.algorithm === 'INPLACE';
     if (addPk) rebuild.push(dropPk ? 'DROP + ADD PRIMARY KEY' : 'ADD PRIMARY KEY');
     if (addCol && !autoInc) {
-      if (below(ctx.version, V8_0_12)) {
+      if (inplace) {
+        rebuild.push('ADD COLUMN with ALGORITHM=INPLACE (only INSTANT adds a column without a rebuild)');
+      } else if (below(ctx.version, V8_0_12)) {
         rebuild.push(`ADD COLUMN (INSTANT is the default only from MySQL 8.0.12; target ${ctx.versionText})`);
       } else if (addColPositioned && below(ctx.version, V8_0_29)) {
         rebuild.push(`ADD COLUMN with FIRST/AFTER (INSTANT adds only a last column before MySQL 8.0.29; target ${ctx.versionText})`);
       }
     }
-    if (dropCol && below(ctx.version, V8_0_29)) {
-      rebuild.push(`DROP COLUMN (INSTANT is the default only from MySQL 8.0.29; target ${ctx.versionText})`);
+    if (dropCol) {
+      if (inplace) {
+        rebuild.push('DROP COLUMN with ALGORITHM=INPLACE (only INSTANT drops a column without a rebuild)');
+      } else if (below(ctx.version, V8_0_29)) {
+        rebuild.push(`DROP COLUMN (INSTANT is the default only from MySQL 8.0.29; target ${ctx.versionText})`);
+      }
     }
     if (rebuild.length > 0) {
       emit('table-rebuild', line, `Rebuilds the table: ${rebuild.join('; ')}.`);
     }
   }
 
-  if (!h.algorithm && !h.lock) {
+  if (!named(h)) {
     emit(
       'no-algorithm-lock',
       line,
@@ -277,19 +366,54 @@ function lintCreateIndex(stmt: SqlStatement, flat: string, emit: Emit): void {
       "CREATE INDEX IF NOT EXISTS: MySQL's CREATE INDEX grammar has no IF NOT EXISTS (MariaDB only). MySQL rejects the statement with a syntax error."
     );
   }
-  if (m[1]?.toUpperCase() === 'FULLTEXT' && h.lock !== 'NONE') {
+  if (explicitBlock(h)) {
     emit(
-      'blocking-fulltext-index',
+      'explicit-blocking-ddl',
       stmt.line,
-      'Adding a FULLTEXT index does not permit concurrent DML; the first one also rebuilds the table unless it has an FTS_DOC_ID column.'
+      `${hintText(h)} blocks writes to the table for the whole statement. Use --ignore explicit-blocking-ddl only for a table small enough to lock.`
     );
   }
-  if (!h.algorithm && !h.lock) {
+  if (m[1]?.toUpperCase() === 'FULLTEXT') {
+    hazard(
+      emit,
+      'blocking-fulltext-index',
+      stmt.line,
+      h,
+      h.lock === 'NONE',
+      'Adding a FULLTEXT index does not permit concurrent DML; the first one also rebuilds the table unless it has an FTS_DOC_ID column.',
+      'adding a FULLTEXT index does not permit concurrent DML.'
+    );
+  }
+  if (!named(h)) {
     emit(
       'no-algorithm-lock',
       stmt.line,
       'No ALGORITHM= or LOCK= clause: MySQL picks the algorithm and lock level itself. Naming one (e.g. LOCK=NONE) makes it fail fast instead.'
     );
+  }
+}
+
+/**
+ * Track `foreign_key_checks` through a SET statement. Only the session value
+ * matters to the migration's own connection: a GLOBAL or PERSIST assignment
+ * does not change it. A scope keyword applies to the assignments after it
+ * that name none (MySQL's rule for SET with several assignments).
+ */
+function trackForeignKeyChecks(flat: string, ctx: Ctx): void {
+  let scope = 'SESSION';
+  for (const part of splitTopLevel(flat.replace(/^SET /i, ''))) {
+    const m =
+      /^(?:(GLOBAL|SESSION|LOCAL|PERSIST|PERSIST_ONLY) )?(?:@@(GLOBAL|SESSION|LOCAL|PERSIST|PERSIST_ONLY)\.|(@@))?(\w+) ?:?= ?(\w+)/i.exec(
+        part
+      );
+    if (!m) continue;
+    if (m[1]) scope = m[1].toUpperCase();
+    // `@@name` with no scope is the session value.
+    const own = (m[2] ?? (m[3] ? 'SESSION' : scope)).toUpperCase();
+    if (m[4].toLowerCase() !== 'foreign_key_checks') continue;
+    if (own === 'SESSION' || own === 'LOCAL') {
+      ctx.fkChecksOff = /^(?:0|OFF|FALSE)$/i.test(m[5]);
+    }
   }
 }
 
@@ -318,8 +442,7 @@ export function lintSql(
     const flat = squash(stmt.code);
 
     if (/^SET\b/i.test(flat)) {
-      const fkc = /\bforeign_key_checks ?= ?(\w+)/i.exec(flat);
-      if (fkc) ctx.fkChecksOff = /^(?:0|OFF|FALSE)$/i.test(fkc[1]);
+      trackForeignKeyChecks(flat, ctx);
       continue;
     }
 
@@ -358,7 +481,29 @@ export function lintSql(
 export function lintMigration(content: string, opts: LintOptions = {}): LintFinding[] {
   const parsed = parseMigration(content);
   const findings: LintFinding[] = [];
-  if (parsed.up) findings.push(...lintSql(parsed.up, 'up', parsed.upLine - 1, opts));
-  if (parsed.down) findings.push(...lintSql(parsed.down, 'down', parsed.downLine - 1, opts));
+  const ignore = new Set(opts.ignore ?? []);
+  if (parsed.up) {
+    findings.push(...lintSql(parsed.up, 'up', parsed.upLine - 1, opts));
+  } else if (!ignore.has('missing-up-section')) {
+    findings.push({
+      rule: 'missing-up-section',
+      severity: RULES['missing-up-section'].severity,
+      section: 'up',
+      line: 1,
+      message:
+        'No UP section: the file needs a line that is only `-- UP`, followed by SQL. `migra up` refuses it, and nothing in it was linted.',
+    });
+  }
+  if (parsed.down) {
+    findings.push(...lintSql(parsed.down, 'down', parsed.downLine - 1, opts));
+  } else if (!ignore.has('missing-down-section')) {
+    findings.push({
+      rule: 'missing-down-section',
+      severity: RULES['missing-down-section'].severity,
+      section: 'down',
+      line: 1,
+      message: 'No DOWN section: `migra down` refuses to roll this migration back.',
+    });
+  }
   return findings;
 }

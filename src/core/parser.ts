@@ -36,7 +36,11 @@ function section(content: string, start: number, end: number): { text: string; l
   return { text, line: text ? lineAt(content, start + lead) : 0 };
 }
 
-export function parseMigration(content: string): ParsedMigration {
+export function parseMigration(input: string): ParsedMigration {
+  // Editors on Windows often save a UTF-8 byte order mark; it would stop the
+  // first line from matching a marker. It holds no newline, so line numbers
+  // are unchanged.
+  const content = input.charCodeAt(0) === 0xfeff ? input.slice(1) : input;
   const up = UP_MARKER.exec(content);
   const down = DOWN_MARKER.exec(content);
 

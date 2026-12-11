@@ -107,3 +107,15 @@ describe('parseMigration marker edge cases', () => {
     expect(result.downLine).toBe(0);
   });
 });
+
+describe('parseMigration: byte order mark', () => {
+  it('reads a file that starts with a UTF-8 BOM, with the same line numbers', () => {
+    const content = '﻿-- UP\nCREATE TABLE a (id INT);\n-- DOWN\nDROP TABLE a;';
+    expect(parseMigration(content)).toEqual({
+      up: 'CREATE TABLE a (id INT);',
+      down: 'DROP TABLE a;',
+      upLine: 2,
+      downLine: 4,
+    });
+  });
+});
