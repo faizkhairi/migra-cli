@@ -192,3 +192,18 @@ describe('dialectForClient: PostgreSQL family', () => {
     expect(dialectForClient('mssql')).toBe('generic');
   });
 });
+
+describe('splitStatements: backslash escape override', () => {
+  // The file text is: SELECT 'a\'; SELECT 2;
+  const sql = String.raw`SELECT 'a\'; SELECT 2;`;
+
+  it('reads a backslash as an escape for mysql by default', () => {
+    expect(splitStatements(sql, 'mysql').map((s) => s.text)).toEqual([sql]);
+  });
+
+  it('reads it as a plain character when escapes are switched off', () => {
+    expect(
+      splitStatements(sql, 'mysql', { backslashEscapes: false }).map((s) => s.text)
+    ).toEqual([String.raw`SELECT 'a\'`, 'SELECT 2']);
+  });
+});

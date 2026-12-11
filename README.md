@@ -80,11 +80,18 @@ Two cases look inside strings, because the server may run that text too:
 
 - A string in a statement that can execute it as SQL (`PREPARE`, `SET`,
   `EXECUTE`, `DO`, `CREATE FUNCTION`/`PROCEDURE`) is scanned as SQL, so
-  `SET @s = 'DROP TABLE t'; PREPARE st FROM @s;` is caught. A string in an
-  `INSERT` or `UPDATE` is data and is not.
+  `SET @s = 'DROP TABLE t'; PREPARE st FROM @s;` is caught. Adjacent
+  literals (`'DROP ' 'TABLE t'`) are joined first, as the server joins them.
+  A string in an `INSERT` or `UPDATE` is data and is not.
 - If the SQL ends inside an unclosed quote or comment (for example a
   backslash escape that the server does not honour), the raw text of that
   last statement is scanned as well, so a `DROP` after it is not hidden.
+- On MySQL and unknown clients the file is also read with backslash escapes
+  off, because a server in `NO_BACKSLASH_ESCAPES` mode ends `'C:\'` at its
+  second quote and runs what follows. A warning from either reading counts.
+  The cost is a possible false alarm: with escapes on, `'it\'s'` is one
+  string, but the second reading ends it early and may flag a destructive
+  keyword later in the same statement's text.
 
 The scan cannot see SQL built at run time any other way (string
 concatenation in a stored procedure, a `CALL` to a routine that drops
@@ -121,13 +128,14 @@ checks it against the MySQL 8.0 and 8.4 reference manual ("Online DDL
 Operations", the ALTER TABLE, CREATE INDEX and DROP INDEX grammar, and
 "Statements That Cause an Implicit Commit"). Both the `UP` and `DOWN`
 sections are checked. The exit code is 1 when any `error` finding remains,
-2 when linting could not run (bad option, missing file, a directory instead
+2 when linting could not run (unknown option or bad value, missing file, a directory instead
 of a file, files given together with `--all`, no database for the pending
 list), and 0 otherwise.
 
 | Rule | Level | Flags |
 |---|---|---|
 | `missing-up-section` | error | no line that is only `-- UP`: `migra up` refuses the file, and nothing in it is linted |
+| `ambiguous-section-marker` | error | a line that starts like a marker but has more text (`-- DOWN: rollback`): `migra up` refuses the file rather than guess where UP ends |
 | `mysql-unsupported-if-exists` | error | `ADD COLUMN IF NOT EXISTS`, `DROP COLUMN IF EXISTS`, `CREATE INDEX IF NOT EXISTS`, `DROP INDEX IF EXISTS` and similar: MariaDB syntax that MySQL rejects |
 | `explicit-blocking-ddl` | error | `ALGORITHM=COPY`, `LOCK=SHARED` or `LOCK=EXCLUSIVE` named on `ALTER TABLE` / `CREATE INDEX`: writes are blocked for the whole statement |
 | `blocking-drop-primary-key` | error | `DROP PRIMARY KEY` without `ADD PRIMARY KEY` in the same statement (COPY only) |
@@ -167,7 +175,8 @@ Options:
   `{ mysqlVersion, files, findings, summary: { errors, warnings, info } }`,
   each finding with file, line, section, rule, severity and message. The
   MySQL-only notice adds `client`, `mysqlOnly` and `message`. When linting
-  cannot run, the output is `{ "error": "..." }` and the exit code is 2.
+  cannot run, the output is `{ "error": "..." }` and the exit code is 2
+  (an unknown option is reported as plain text on stderr, also with exit 2).
 - `--ignore <rule,rule>`: skip rules, e.g. `explicit-blocking-ddl` for an
   intentional `ALGORITHM=COPY` on a small table.
 - `--all`: lint every migration file without connecting to the database.
@@ -219,8 +228,11 @@ Templates: `create-table`, `add-column`, `add-index`, `add-foreign-key`, `blank`
 
 Each marker must be a line of its own (`-- UP`, `-- DOWN`, any case,
 surrounding spaces allowed), so a comment such as `-- Downstream jobs read
-this` is just a comment. A UTF-8 byte order mark at the start of the file is
-ignored.
+this` is just a comment. A line that starts like a marker but has more text
+(`-- DOWN: rollback`, `-- UP (create users)`) is refused rather than guessed
+at, because reading it as a comment would run the rollback SQL as part of UP:
+put the marker alone on its line and the note on its own comment line. A
+UTF-8 byte order mark at the start of the file is ignored.
 
 ```sql
 -- UP

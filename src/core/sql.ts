@@ -115,8 +115,25 @@ interface Scan {
   open: boolean;
 }
 
-function scan(sql: string, dialect: SqlDialect): Scan {
-  const r = RULES[dialect];
+export interface ScanOptions {
+  /**
+   * Override the dialect's backslash-escape rule. MySQL turns escapes off
+   * with the NO_BACKSLASH_ESCAPES SQL mode, which a file cannot show.
+   */
+  backslashEscapes?: boolean;
+}
+
+/** Whether the dialect reads a backslash in a string as an escape by default. */
+export function usesBackslashEscapes(dialect: SqlDialect): boolean {
+  return RULES[dialect].backslashEscapes;
+}
+
+function scan(sql: string, dialect: SqlDialect, opts: ScanOptions = {}): Scan {
+  const base = RULES[dialect];
+  const r =
+    opts.backslashEscapes === undefined
+      ? base
+      : { ...base, backslashEscapes: opts.backslashEscapes };
   const out: string[] = [];
   const ends: number[] = [];
   const n = sql.length;
@@ -262,9 +279,10 @@ export function maskSql(sql: string, dialect: SqlDialect = 'generic'): string {
 /** Split a script into statements, each with the line it starts on. */
 export function splitStatements(
   sql: string,
-  dialect: SqlDialect = 'generic'
+  dialect: SqlDialect = 'generic',
+  opts: ScanOptions = {}
 ): SqlStatement[] {
-  const { masked, ends, open } = scan(sql, dialect);
+  const { masked, ends, open } = scan(sql, dialect, opts);
   const statements: SqlStatement[] = [];
   const bounds = [...ends, masked.length];
   let start = 0;

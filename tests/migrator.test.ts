@@ -263,3 +263,41 @@ describe('dialectOf', () => {
     expect(dialectOf(db)).toBe('sqlite');
   });
 });
+
+describe('marker lines with extra text', () => {
+  it('refuses to apply a file whose DOWN marker carries a note, and runs none of its SQL', async () => {
+    writeFileSync(
+      join(TEST_DIR, '001_index.sql'),
+      '-- UP\nCREATE TABLE a (id INTEGER);\n-- DOWN: remove the table\nDROP TABLE a;\n',
+      'utf-8'
+    );
+    await expect(migrateUp(db, TEST_DIR, { force: true })).rejects.toThrow(
+      /line 3 looks like a section marker/
+    );
+    expect(await db.schema.hasTable('a')).toBe(false);
+  });
+
+  it('still rolls back an applied file whose stray marker-like line sits in UP', async () => {
+    writeMigration('001_a.sql', 'CREATE TABLE a (id INTEGER);', 'DROP TABLE a;');
+    await migrateUp(db, TEST_DIR);
+    writeFileSync(
+      join(TEST_DIR, '001_a.sql'),
+      '-- UP\n-- UP: note added later\nCREATE TABLE a (id INTEGER);\n-- DOWN\nDROP TABLE a;\n',
+      'utf-8'
+    );
+    await migrateDown(db, TEST_DIR, { force: true });
+    expect(await db.schema.hasTable('a')).toBe(false);
+  });
+
+  it('refuses to roll back when the marker-like line sits in DOWN', async () => {
+    writeMigration('001_a.sql', 'CREATE TABLE a (id INTEGER);', 'DROP TABLE a;');
+    await migrateUp(db, TEST_DIR);
+    writeFileSync(
+      join(TEST_DIR, '001_a.sql'),
+      '-- UP\nCREATE TABLE a (id INTEGER);\n-- DOWN\n-- UP: re-create later\nDROP TABLE a;\n',
+      'utf-8'
+    );
+    await expect(migrateDown(db, TEST_DIR, { force: true })).rejects.toThrow(/line 4 looks like/);
+    expect(await db.schema.hasTable('a')).toBe(true);
+  });
+});

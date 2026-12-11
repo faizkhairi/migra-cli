@@ -233,3 +233,45 @@ describe('checkSafety: more destructive forms', () => {
     expect(checkSafety('ALTER DEFAULT PRIVILEGES IN SCHEMA s GRANT TRUNCATE ON TABLES TO app;')).toEqual([]);
   });
 });
+
+describe('checkSafety: backslash escapes switched off on the server', () => {
+  // The file text is: INSERT INTO t VALUES ('C:\'); DROP TABLE users; -- don't worry
+  const sql = "INSERT INTO t VALUES ('C:\\'); DROP TABLE users; -- don't worry";
+
+  it('flags a DROP that only NO_BACKSLASH_ESCAPES would run, for mysql', () => {
+    expect(checkSafety(sql, { dialect: 'mysql' })).toEqual([{ label: 'DROP TABLE', line: 1 }]);
+  });
+
+  it('flags it for an unknown client too', () => {
+    expect(checkSafety(sql, { dialect: 'generic' })).toEqual([{ label: 'DROP TABLE', line: 1 }]);
+  });
+
+  it('keeps one warning per line when the two readings place a statement differently', () => {
+    expect(checkSafety("SELECT 'a\\';\nDROP TABLE x;", { dialect: 'mysql' })).toEqual([
+      { label: 'DROP TABLE', line: 1 },
+      { label: 'DROP TABLE', line: 2 },
+    ]);
+  });
+
+  it('keeps a plain escaped quote quiet when nothing destructive follows', () => {
+    expect(checkSafety("INSERT INTO t VALUES ('it\\'s fine');", { dialect: 'mysql' })).toEqual([]);
+  });
+});
+
+describe('checkSafety: adjacent string literals', () => {
+  it('joins adjacent literals in dynamic SQL, as the server does', () => {
+    expect(checkSafety("PREPARE st FROM 'DROP ' 'TABLE users';", { dialect: 'mysql' })).toEqual([
+      { label: 'DROP TABLE', line: 1 },
+    ]);
+  });
+
+  it('joins literals split across lines', () => {
+    expect(checkSafety("SET @s = 'TRUNC'\n  'ATE t';", { dialect: 'mysql' })).toEqual([
+      { label: 'TRUNCATE', line: 1 },
+    ]);
+  });
+
+  it('does not join literals separated by code', () => {
+    expect(checkSafety("SET @a = 'DROP ', @b = 'TABLE users';", { dialect: 'mysql' })).toEqual([]);
+  });
+});

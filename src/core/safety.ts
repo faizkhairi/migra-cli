@@ -15,7 +15,15 @@
  *   checked too.
  */
 
-import { splitStatements, splitTopLevel, squash, type SqlDialect } from './sql.js';
+import {
+  splitStatements,
+  splitTopLevel,
+  squash,
+  usesBackslashEscapes,
+  type ScanOptions,
+  type SqlDialect,
+  type SqlStatement,
+} from './sql.js';
 
 export interface SafetyWarning {
   label: string;
@@ -88,47 +96,78 @@ export function destructiveLabel(code: string): string | null {
 /** Raw contents of the quoted strings in a statement (quotes stripped, unescaped). */
 function stringLiterals(text: string, code: string): string[] {
   const out: string[] = [];
+  let prevEnd = -1;
   for (const m of code.matchAll(/(['"])[_\r\n]*\1/g)) {
-    const start = (m.index ?? 0) + 1;
-    const raw = text.slice(start, start + m[0].length - 2);
-    out.push(raw.replace(/\\(.)/g, '$1').replace(/''/g, "'").replace(/""/g, '"'));
+    const at = m.index ?? 0;
+    const raw = text.slice(at + 1, at + m[0].length - 1);
+    // Unescaping only removes backslashes, so it can reveal a keyword but
+    // never hide one: it is safe whichever escape rule the server uses.
+    const value = raw.replace(/\\(.)/g, '$1').replace(/''/g, "'").replace(/""/g, '"');
+    // Adjacent literals ('DROP ' 'TABLE t') are one string to the server.
+    if (prevEnd >= 0 && /^\s*$/.test(code.slice(prevEnd, at))) out[out.length - 1] += value;
+    else out.push(value);
+    prevEnd = at + m[0].length;
   }
   return out;
 }
 
-function labelOf(sql: string, dialect: SqlDialect): string | null {
-  for (const stmt of splitStatements(sql, dialect)) {
+function labelOf(sql: string, dialect: SqlDialect, scan: ScanOptions): string | null {
+  for (const stmt of splitStatements(sql, dialect, scan)) {
     const label = destructiveLabel(stmt.code);
     if (label) return label;
   }
   return null;
 }
 
-function statementLabel(text: string, code: string, open: boolean, dialect: SqlDialect): string | null {
-  const direct = destructiveLabel(code);
+function statementLabel(
+  stmt: SqlStatement,
+  dialect: SqlDialect,
+  scan: ScanOptions
+): string | null {
+  const direct = destructiveLabel(stmt.code);
   if (direct) return direct;
 
-  if (DYNAMIC_SQL.test(squash(code))) {
-    for (const literal of stringLiterals(text, code)) {
-      const label = labelOf(literal, dialect);
+  if (DYNAMIC_SQL.test(squash(stmt.code))) {
+    for (const literal of stringLiterals(stmt.text, stmt.code)) {
+      const label = labelOf(literal, dialect, scan);
       if (label) return label;
     }
   }
 
   // Unclosed quote or comment: everything after it is hidden in `code`.
-  if (open) return destructiveLabel(text);
+  if (stmt.open) return destructiveLabel(stmt.text);
   return null;
+}
+
+function scanWarnings(
+  sql: string,
+  dialect: SqlDialect,
+  offset: number,
+  scan: ScanOptions
+): SafetyWarning[] {
+  const warnings: SafetyWarning[] = [];
+  for (const stmt of splitStatements(sql, dialect, scan)) {
+    const label = statementLabel(stmt, dialect, scan);
+    if (label) warnings.push({ label, line: stmt.line + offset });
+  }
+  return warnings;
 }
 
 export function checkSafety(sql: string, opts: SafetyOptions = {}): SafetyWarning[] {
   const offset = opts.lineOffset ?? 0;
   const dialect = opts.dialect ?? 'generic';
-  const warnings: SafetyWarning[] = [];
+  const warnings = scanWarnings(sql, dialect, offset, {});
+  if (!usesBackslashEscapes(dialect)) return warnings;
 
-  for (const stmt of splitStatements(sql, dialect)) {
-    const label = statementLabel(stmt.text, stmt.code, stmt.open === true, dialect);
-    if (label) warnings.push({ label, line: stmt.line + offset });
+  // With NO_BACKSLASH_ESCAPES set, MySQL reads 'C:\' as a whole string, so
+  // a statement hidden inside it under the default reading runs. Read the
+  // file both ways and keep every statement either reading flags.
+  const seen = new Set(warnings.map((w) => w.line));
+  for (const w of scanWarnings(sql, dialect, offset, { backslashEscapes: false })) {
+    if (!seen.has(w.line)) {
+      warnings.push(w);
+      seen.add(w.line);
+    }
   }
-
-  return warnings;
+  return warnings.sort((a, b) => a.line - b.line);
 }
