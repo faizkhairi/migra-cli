@@ -2,6 +2,45 @@
 
 All notable changes to this project are documented in this file.
 
+## 2.1.0
+
+### Added
+
+- `migra lint [files...]`: MySQL lint for migrations. Flags ALTER TABLE and
+  CREATE INDEX operations that block writes for their whole run (COPY-only
+  operations, `CONVERT TO CHARACTER SET`, `FULLTEXT` indexes,
+  `AUTO_INCREMENT` columns), operations that rebuild the table (some
+  version-gated by `--mysql-version`), MariaDB-only `IF [NOT] EXISTS` clauses
+  that MySQL rejects, multi-statement migrations that MySQL cannot run
+  atomically, and statements with no `ALGORITHM=` / `LOCK=` clause. Rules
+  follow the MySQL 8.0 and 8.4 reference manual. Default target is the
+  pending migrations; `--all` lints every file without a database;
+  `--format json`, `--ignore <rules>`. Exit code 1 on error-level findings,
+  2 when linting could not run. Non-MySQL clients get a "MySQL only" notice.
+- `src/core/sql.ts`: a comment- and quote-aware statement splitter
+  (`--`, `#` on MySQL, block comments, quoted strings and identifiers,
+  PostgreSQL dollar quoting, MySQL executable comments), used by the safety
+  check and the linter.
+- `engines.node` set to `>=20`, matching the `commander` 14 requirement.
+
+### Fixed
+
+- The destructive-statement check no longer fires on `DROP TABLE` (or any
+  other keyword) inside a comment or a string literal.
+- It now catches a statement split across lines, such as `DROP` and `TABLE`
+  on separate lines, and a `DROP` in a later clause of an ALTER TABLE
+  (`ALTER TABLE t ADD c INT, DROP d`).
+- `ALTER TABLE ... DROP COLUMN` gives one warning instead of two; every
+  statement gives at most one.
+- Warning line numbers now point into the migration file instead of counting
+  from the start of the UP or DOWN section.
+- `TRUNCATE(x, d)` (the MySQL numeric function) is no longer reported as a
+  `TRUNCATE` statement.
+- The `-- UP` / `-- DOWN` markers must now sit on their own line. Before,
+  a comment such as `-- Downstream jobs read this` ended the UP section
+  early, so the statements after it were neither run nor checked while the
+  migration was still recorded as applied.
+
 ## 2.0.0
 
 ### Breaking
