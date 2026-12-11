@@ -7,20 +7,23 @@ A database migration tool CLI with rollback support, destructive operation safet
 
 ## Features
 
-- **Generate migrations** — Timestamped SQL files with UP/DOWN sections
-- **Run pending** — Apply all pending migrations with batch tracking
-- **Rollback** — Undo the last batch of migrations
-- **Status table** — See applied vs pending migrations at a glance
+- **Generate migrations**: Timestamped SQL files with UP/DOWN sections
+- **Run pending**: Apply all pending migrations with batch tracking
+- **Rollback**: Undo the last batch of migrations
+- **Status table**: See applied vs pending migrations at a glance
 - **Safety checks**: Refuses to run DROP TABLE, TRUNCATE, DELETE FROM, DROP COLUMN, or ALTER TABLE ... DROP unless confirmed or run with `--force`
 - **Transactional**: Each migration's SQL and its tracking row are applied in a single database transaction
-- **Templates** — create-table, add-column, add-index, add-foreign-key
-- **Multi-database** — PostgreSQL, MySQL, SQLite via Knex.js
+- **MySQL lint**: `migra lint` flags ALTER TABLE operations that block writes or rebuild the table, and MariaDB-only syntax MySQL rejects
+- **Templates**: create-table, add-column, add-index, add-foreign-key
+- **Multi-database**: PostgreSQL, MySQL, SQLite via Knex.js
 
 ## Install
 
 ```bash
 npm install -g @faizkhairi/migra-cli
 ```
+
+Requires Node.js 20 or later.
 
 ## Quick Start
 
@@ -50,6 +53,7 @@ migra down
 | `migra up [--force]` | Run all pending migrations |
 | `migra down [--yes] [--force]` | Rollback the last batch |
 | `migra status` | Show applied vs pending migrations |
+| `migra lint [files...]` | Check migrations for MySQL lock hazards (see below) |
 
 ### Destructive migration safety
 
@@ -65,6 +69,16 @@ This applies to both `up` and `down`: a `DOWN` section that drops what its
 `UP` created is destructive too, and needs `--force` (or confirmation) the
 same as any other destructive statement.
 
+The scan works per statement and ignores comments (`--`, `/* */`, and `#` on
+MySQL) and the content of quoted strings, so `-- DROP TABLE users` in a note
+does not trigger it, while a `DROP` and `TABLE` split over two lines does.
+Each statement gives at most one warning, and line numbers point into the
+migration file. MySQL executable comments (`/*!50001 ... */`) are scanned as
+code, because MySQL runs them. The `DELIMITER` command is not supported: it
+belongs to the mysql command-line client, not to the server, so a file that
+needs it does not run through `migra` in any case, and the scanner splits
+such a file on the inner semicolons.
+
 ### Transactions and DDL
 
 Each migration's SQL and its `migra_migrations` tracking row are executed in
@@ -78,6 +92,55 @@ runs; only the parts of the migration before/after that point are protected.
 operations (certain `ALTER TABLE` forms) still cause an implicit commit.
 Design migrations to be safely re-run (e.g. `CREATE TABLE IF NOT EXISTS`)
 when targeting MySQL.
+
+### MySQL lint
+
+```bash
+migra lint                         # pending migrations (reads the tracking table, read-only)
+migra lint --all                   # every file in migrationsDir, no database needed
+migra lint migrations/2026*.sql    # specific files, migra.json optional
+migra lint --all --mysql-version 8.0.35 --format json
+```
+
+`migra lint` reads the SQL only (it does not see your live schema) and
+checks it against the MySQL 8.0 and 8.4 reference manual ("Online DDL
+Operations", the ALTER TABLE, CREATE INDEX and DROP INDEX grammar, and
+"Statements That Cause an Implicit Commit"). Both the `UP` and `DOWN`
+sections are checked. The exit code is 1 when any `error` finding remains,
+2 when linting could not run (bad option, missing file, no database for the
+pending list), and 0 otherwise.
+
+| Rule | Level | Flags |
+|---|---|---|
+| `mysql-unsupported-if-exists` | error | `ADD COLUMN IF NOT EXISTS`, `DROP COLUMN IF EXISTS`, `CREATE INDEX IF NOT EXISTS`, `DROP INDEX IF EXISTS` and similar: MariaDB syntax that MySQL rejects |
+| `blocking-drop-primary-key` | error | `DROP PRIMARY KEY` without `ADD PRIMARY KEY` in the same statement (COPY only) |
+| `blocking-add-foreign-key` | error | `ADD FOREIGN KEY` while `foreign_key_checks` is on (COPY only); a preceding `SET foreign_key_checks = 0` clears it |
+| `blocking-convert-charset` | error | `CONVERT TO CHARACTER SET` (rebuilds, no concurrent DML) |
+| `blocking-fulltext-index` | error | adding a `FULLTEXT` index (no concurrent DML) |
+| `blocking-auto-increment-column` | error | adding an `AUTO_INCREMENT` column (no concurrent DML) |
+| `column-definition-change` | warning | `MODIFY` / `CHANGE`: a type change copies the table, a NULL/NOT NULL change rebuilds it |
+| `table-rebuild` | warning | `ADD PRIMARY KEY`, `ROW_FORMAT`, `FORCE`, `ENGINE=`; `ADD COLUMN` before 8.0.12; `ADD COLUMN ... FIRST/AFTER` and `DROP COLUMN` before 8.0.29 |
+| `non-atomic-ddl` | warning | a section with more than one statement where at least one is DDL: MySQL commits at each DDL statement |
+| `no-algorithm-lock` | info | `ALTER TABLE` / `CREATE INDEX` without `ALGORITHM=` or `LOCK=` |
+
+Naming the algorithm turns a silent fallback into an error: with
+`ALGORITHM=INSTANT` or `LOCK=NONE` the server refuses an operation it cannot
+run that way instead of blocking writes, so the blocking and rebuild rules
+stay quiet for that statement (`ALGORITHM=INPLACE` also quiets the COPY-only
+ones). `ALGORITHM=COPY` never quiets anything.
+
+Options:
+
+- `--mysql-version <x.y.z>`: target server version for the version-gated
+  rules (default `8.0.0`, the most conservative; set your real version).
+- `--format text|json`: JSON output lists every finding with file, line,
+  section, rule, severity and message.
+- `--ignore <rule,rule>`: skip rules, e.g. an intentional `ALGORITHM=COPY`
+  on a small table.
+- `--all`: lint every migration file without connecting to the database.
+
+With a `pg` or `better-sqlite3` client in `migra.json`, `migra lint` prints
+that its rules cover MySQL only and exits 0.
 
 ### Generate Options
 
@@ -145,17 +208,23 @@ migra-cli/
 │   │   ├── generate.ts       # Generate migration files
 │   │   ├── up.ts             # Run pending migrations
 │   │   ├── down.ts           # Rollback last batch
-│   │   └── status.ts         # Show migration status
+│   │   ├── status.ts         # Show migration status
+│   │   └── lint.ts           # MySQL lint command
 │   ├── core/
 │   │   ├── migrator.ts       # Migration execution engine
 │   │   ├── parser.ts         # SQL UP/DOWN parser
 │   │   ├── safety.ts         # Destructive operation detector
+│   │   ├── sql.ts            # Comment/quote-aware statement splitter
+│   │   ├── lint.ts           # MySQL lint rules
+│   │   ├── prompt.ts         # Confirmation prompt
 │   │   └── connection.ts     # Knex connection manager
 │   └── templates/
 │       └── index.ts          # SQL migration templates
 └── tests/
     ├── parser.test.ts        # SQL parser tests
     ├── safety.test.ts        # Safety check tests
+    ├── sql.test.ts           # Statement splitter tests
+    ├── lint.test.ts          # MySQL lint rule tests
     └── migrator.test.ts      # Full migration lifecycle (SQLite in-memory)
 ```
 
