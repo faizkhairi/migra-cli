@@ -246,15 +246,50 @@ describe('checkSafety: backslash escapes switched off on the server', () => {
     expect(checkSafety(sql, { dialect: 'generic' })).toEqual([{ label: 'DROP TABLE', line: 1 }]);
   });
 
-  it('keeps one warning per line when the two readings place a statement differently', () => {
+  it('reports the statement where each reading places it', () => {
+    // Default reading: the string never closes, so the raw text of line 1 is
+    // checked. Escapes off: DROP TABLE x is its own statement on line 2.
     expect(checkSafety("SELECT 'a\\';\nDROP TABLE x;", { dialect: 'mysql' })).toEqual([
       { label: 'DROP TABLE', line: 1 },
       { label: 'DROP TABLE', line: 2 },
     ]);
   });
 
+  it('keeps a hidden DROP that shares a line with a flagged DELETE', () => {
+    const sql2 = "DELETE FROM t WHERE id = 1; SELECT 'a\\'; DROP TABLE users; -- '";
+    expect(checkSafety(sql2, { dialect: 'mysql' })).toEqual([
+      { label: 'DELETE FROM', line: 1 },
+      { label: 'DROP TABLE', line: 1 },
+    ]);
+  });
+
   it('keeps a plain escaped quote quiet when nothing destructive follows', () => {
     expect(checkSafety("INSERT INTO t VALUES ('it\\'s fine');", { dialect: 'mysql' })).toEqual([]);
+  });
+
+  it('does not read seed data as code after an escaped quote', () => {
+    const seed = "INSERT INTO faq VALUES (1, 'Can\\'t log in', 'Delete from your cache and retry');";
+    expect(checkSafety(seed, { dialect: 'mysql' })).toEqual([]);
+  });
+
+  it('does not scan comments or later data after an escaped quote', () => {
+    const seed =
+      "INSERT INTO t VALUES ('it\\'s');\n-- later: do not DROP TABLE users here\n" +
+      "INSERT INTO docs VALUES ('Run TRUNCATE logs weekly');\nCREATE TABLE x (id INT);";
+    expect(checkSafety(seed, { dialect: 'mysql' })).toEqual([]);
+  });
+
+  it('reports a real DROP after an escaped quote once, on its own line', () => {
+    expect(checkSafety("INSERT INTO t VALUES ('it\\'s');\nDROP TABLE old;", { dialect: 'mysql' })).toEqual([
+      { label: 'DROP TABLE', line: 2 },
+    ]);
+  });
+
+  it('flags a statement hidden in a string even when it follows a semicolon in the data', () => {
+    // Known false alarm: with escapes off this text is a DROP statement.
+    expect(checkSafety("INSERT INTO t VALUES ('it\\'s; DROP TABLE x is bad');", { dialect: 'mysql' })).toEqual([
+      { label: 'DROP TABLE', line: 1 },
+    ]);
   });
 });
 

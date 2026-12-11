@@ -153,4 +153,50 @@ describe('parseMigration: marker lines with extra text', () => {
     const content = '-- UP\r\nCREATE TABLE a (id INT);\r\n-- DOWN - rollback\r\nDROP TABLE a;';
     expect(parseMigration(content).ambiguousMarkers).toEqual([{ line: 3, marker: 'down' }]);
   });
+
+  it.each([
+    ['three dashes', '--- DOWN'],
+    ['three dashes, no space', '---DOWN'],
+    ['a banner', '-- ---- DOWN ----'],
+    ['a no-break space', '-- DOWN'],
+    ['code before the marker', 'SELECT 1; -- DOWN'],
+  ])('reports a DOWN spelled with %s', (_name, spelled) => {
+    const content = `-- UP\nCREATE TABLE a (id INT);\n${spelled}\nDROP INDEX i ON t;`;
+    expect(parseMigration(content).ambiguousMarkers).toEqual([{ line: 3, marker: 'down' }]);
+  });
+
+  it('reports a second bare DOWN marker', () => {
+    const content = '-- UP\nCREATE TABLE a (id INT);\n-- DOWN\nDROP TABLE a;\n-- DOWN\nSELECT 1;';
+    expect(parseMigration(content).ambiguousMarkers).toEqual([{ line: 5, marker: 'down' }]);
+  });
+
+  it('does not report a compound word such as Up-to-date', () => {
+    const content = '-- UP\n-- Up-to-date copy of the table\nCREATE TABLE a (id INT);\n-- DOWN\nDROP TABLE a;';
+    expect(parseMigration(content).ambiguousMarkers).toEqual([]);
+  });
+
+  it('does not report a worded comment after code when the real marker is present', () => {
+    const content = '-- UP\nCREATE TABLE a (id INT); -- down the line, split it\n-- DOWN\nDROP TABLE a;';
+    expect(parseMigration(content).ambiguousMarkers).toEqual([]);
+  });
+
+  it('ignores a header above the first real marker', () => {
+    const content = '-- UP: create users table\n-- UP\nCREATE TABLE users (id INT);\n-- DOWN\nDROP TABLE users;';
+    expect(parseMigration(content).ambiguousMarkers).toEqual([]);
+  });
+
+  it('reports a marker-like line inside a block comment (the check is textual)', () => {
+    const content = '-- UP\n/*\n-- DOWN: old note\n*/\nCREATE TABLE a (id INT);\n-- DOWN\nDROP TABLE a;';
+    expect(parseMigration(content).ambiguousMarkers).toEqual([{ line: 3, marker: 'down' }]);
+  });
+});
+
+describe('parseMigration: DOWN written before UP', () => {
+  it('ends the DOWN section where UP starts', () => {
+    const parsed = parseMigration('-- DOWN\nDROP TABLE a;\n-- UP\nCREATE TABLE a (id INT);');
+    expect(parsed.down).toBe('DROP TABLE a;');
+    expect(parsed.up).toBe('CREATE TABLE a (id INT);');
+    expect(parsed.upLine).toBe(4);
+    expect(parsed.downLine).toBe(2);
+  });
 });

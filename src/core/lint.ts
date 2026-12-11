@@ -47,7 +47,7 @@ export const RULES: Record<string, { severity: Severity; summary: string }> = {
   },
   'ambiguous-section-marker': {
     severity: 'error',
-    summary: 'A line such as `-- DOWN: note` looks like a marker but is not one: `migra up` and `migra down` refuse the file',
+    summary: 'A line such as `-- DOWN: note` or `--- DOWN` looks like a marker but is not one: `migra up` refuses the file (`migra down` only when the line is in DOWN)',
   },
   'explicit-blocking-ddl': {
     severity: 'error',
@@ -501,7 +501,7 @@ export function lintMigration(content: string, opts: LintOptions = {}): LintFind
         severity: RULES['ambiguous-section-marker'].severity,
         section: m.marker,
         line: m.line,
-        message: `This line looks like a \`-- ${m.marker.toUpperCase()}\` marker but has more text, so it is not one and \`migra\` refuses the file. Put the marker alone on its line and move the note to its own comment.`,
+        message: `This line looks like a \`-- ${m.marker.toUpperCase()}\` marker but is not one, so \`migra\` refuses the file rather than guess where the section ends. Put the marker alone on its line and any note on a comment line of its own.`,
       });
     }
   }
