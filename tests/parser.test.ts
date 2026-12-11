@@ -116,8 +116,26 @@ describe('parseMigration: byte order mark', () => {
       down: 'DROP TABLE a;',
       upLine: 2,
       downLine: 4,
+      upMarkerLine: 1,
+      downMarkerLine: 3,
       ambiguousMarkers: [],
     });
+  });
+});
+
+describe('parseMigration: marker lines', () => {
+  it('reports the marker lines, also when a section holds nothing', () => {
+    const result = parseMigration('-- note\n-- UP\n\n-- DOWN\n');
+    expect(result.upMarkerLine).toBe(2);
+    expect(result.downMarkerLine).toBe(4);
+    expect(result.up).toBe('');
+    expect(result.upLine).toBe(0);
+  });
+
+  it('reports 0 for a marker that is missing', () => {
+    const result = parseMigration('-- UP\nSELECT 1;');
+    expect(result.upMarkerLine).toBe(1);
+    expect(result.downMarkerLine).toBe(0);
   });
 });
 

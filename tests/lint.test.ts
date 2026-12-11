@@ -274,6 +274,7 @@ CREATE TABLE z (id INT);`;
       ...lintSql('ALTER TABLE t ADD INDEX i (c), ALGORITHM=COPY', 'up', 0).map((f) => f.rule),
       ...lintMigration('SELECT 1;').map((f) => f.rule),
       ...lintMigration('-- UP\nSELECT 1;\n-- DOWN: note\nSELECT 1;').map((f) => f.rule),
+      ...lintMigration('-- UP\n-- not written yet\n-- DOWN\nSELECT 1;').map((f) => f.rule),
     ]);
     expect([...ids].sort()).toEqual(Object.keys(RULES).sort());
   });
@@ -439,6 +440,16 @@ describe('lintMigration: missing sections and BOM', () => {
   it('reports only the missing DOWN when UP is present', () => {
     const f = lintMigration('-- UP\nCREATE TABLE a (id INT);');
     expect(f.map((x) => x.rule)).toEqual(['missing-down-section']);
+  });
+
+  it('warns about a section that has only comments or nothing, on its marker line', () => {
+    const f = lintMigration('-- header\n-- UP\n-- Write the SQL here.\n\n-- DOWN\n');
+    expect(f.map((x) => [x.rule, x.severity, x.section, x.line])).toEqual([
+      ['empty-section', 'warning', 'up', 2],
+      ['empty-section', 'warning', 'down', 5],
+    ]);
+    expect(f[0].message).toContain('`migra up` refuses to run it');
+    expect(lintMigration('-- UP\n-- todo\n-- DOWN\nSELECT 1;', { ignore: ['empty-section'] })).toEqual([]);
   });
 
   it('honours --ignore for the section rules', () => {

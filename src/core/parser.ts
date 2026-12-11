@@ -29,6 +29,10 @@ export interface ParsedMigration {
   upLine: number;
   /** 1-based file line where the DOWN SQL starts (0 when there is no DOWN section). */
   downLine: number;
+  /** 1-based file line of the `-- UP` marker (0 when there is none). */
+  upMarkerLine: number;
+  /** 1-based file line of the `-- DOWN` marker (0 when there is none). */
+  downMarkerLine: number;
   /** Lines that look like a marker but are not one (1-based file line, marker word). */
   ambiguousMarkers: { line: number; marker: 'up' | 'down' }[];
 }
@@ -96,6 +100,8 @@ export function parseMigration(input: string): ParsedMigration {
     down: downPart.text,
     upLine: upPart.line,
     downLine: downPart.line,
+    upMarkerLine,
+    downMarkerLine,
     ambiguousMarkers,
   };
 }

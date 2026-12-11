@@ -12,9 +12,9 @@ A database migration tool CLI with rollback support, destructive operation safet
 - **Rollback**: Undo the last batch of migrations
 - **Status table**: See applied vs pending migrations at a glance
 - **Safety checks**: Refuses to run DROP TABLE, TRUNCATE, DELETE FROM, DROP COLUMN, or ALTER TABLE ... DROP unless confirmed or run with `--force`
-- **Transactional**: Each migration's SQL and its tracking row are applied in a single database transaction
+- **Transactional**: Each migration runs one statement at a time inside a single database transaction, together with its tracking row
 - **MySQL lint**: `migra lint` flags ALTER TABLE operations that block writes or rebuild the table, and MariaDB-only syntax MySQL rejects
-- **Templates**: create-table, add-column, add-index, add-foreign-key
+- **Templates**: create-table, add-column, add-index, add-foreign-key, written for the configured database
 - **Multi-database**: PostgreSQL, MySQL, SQLite via Knex.js
 
 ## Install
@@ -23,7 +23,9 @@ A database migration tool CLI with rollback support, destructive operation safet
 npm install -g @faizkhairi/migra-cli
 ```
 
-Requires Node.js 20 or later.
+Requires Node.js 20 or later. The drivers for PostgreSQL (`pg`), MySQL
+(`mysql2`) and SQLite (`better-sqlite3`) are included, so a global install
+needs no driver of its own.
 
 ## Quick Start
 
@@ -54,6 +56,10 @@ migra down
 | `migra down [--yes] [--force]` | Rollback the last batch |
 | `migra status` | Show applied vs pending migrations |
 | `migra lint [files...]` | Check migrations for MySQL lock hazards (see below) |
+
+A failure (no connection, a failing statement, a refused migration) prints
+one message and exits 1. Add `--verbose` to any command to print the stack
+trace as well; `DEBUG=knex:*` prints the queries Knex runs.
 
 ### Destructive migration safety
 
@@ -103,17 +109,28 @@ such a file on the inner semicolons.
 
 ### Transactions and DDL
 
-Each migration's SQL and its `migra_migrations` tracking row are executed in
-a single database transaction, so a failure partway through (a bad statement,
-or the tracking insert itself failing) leaves neither applied. On
-**PostgreSQL**, DDL is transactional, so this gives you a real all-or-nothing
-guarantee. On **MySQL**, DDL statements implicitly commit the current
-transaction, so a `CREATE TABLE`/`ALTER TABLE` cannot be rolled back once it
-runs; only the parts of the migration before/after that point are protected.
-**SQLite** supports transactional DDL for most statements, but some
-operations (certain `ALTER TABLE` forms) still cause an implicit commit.
-Design migrations to be safely re-run (e.g. `CREATE TABLE IF NOT EXISTS`)
-when targeting MySQL.
+Each migration's statements run one at a time inside a single database
+transaction, followed by its `migra_migrations` tracking row. The SQL is
+split with the same comment- and quote-aware rules as the safety check, so
+no driver needs a multi-statement option (such as `multipleStatements` for
+`mysql2`). A trigger or routine body (`BEGIN ... END`) is sent as one
+statement, so `DELIMITER` is not needed, and a PostgreSQL dollar-quoted body
+is never split. When a statement fails, the error names the file, the
+section, the statement's line in the file and the statement itself.
+
+On **PostgreSQL** and **SQLite**, DDL is transactional: a failure partway
+through (a bad statement, or the tracking insert itself) leaves nothing of
+the migration applied. A PostgreSQL statement that cannot run inside a
+transaction, such as `CREATE INDEX CONCURRENTLY`, fails.
+
+On **MySQL**, each DDL statement (`CREATE`, `ALTER`, `DROP`, `RENAME`,
+`TRUNCATE` and others) commits implicitly before and after it runs. It
+cannot be rolled back, and it also commits the statements that ran before
+it. So when a statement fails after a DDL statement has run, everything up
+to that DDL statement stays applied and the migration is not recorded; the
+error says so. `migra lint` warns about such files (`non-atomic-ddl`).
+Prefer one DDL statement per MySQL migration, or write SQL that can safely
+run again (`CREATE TABLE IF NOT EXISTS`).
 
 ### MySQL lint
 
@@ -146,8 +163,9 @@ list), and 0 otherwise.
 | `blocking-auto-increment-column` | error | adding an `AUTO_INCREMENT` column (no concurrent DML) |
 | `column-definition-change` | warning | `MODIFY` / `CHANGE`: a type change copies the table, a NULL/NOT NULL change rebuilds it |
 | `table-rebuild` | warning | `ADD PRIMARY KEY`, `ROW_FORMAT`, `FORCE`, `ENGINE=`; `ADD COLUMN` before 8.0.12; `ADD COLUMN ... FIRST/AFTER` and `DROP COLUMN` before 8.0.29; `ADD COLUMN` / `DROP COLUMN` with `ALGORITHM=INPLACE` on any version |
-| `non-atomic-ddl` | warning | a section with more than one statement where at least one is DDL: MySQL commits at each DDL statement |
+| `non-atomic-ddl` | warning | a section with more than one statement where at least one is DDL: MySQL commits before and after each DDL statement |
 | `missing-down-section` | warning | no line that is only `-- DOWN`: `migra down` cannot roll the migration back |
+| `empty-section` | warning | an UP or DOWN section with only comments (a new `blank` template): `migra up` or `migra down` refuses it until it has SQL |
 | `no-algorithm-lock` | info | `ALTER TABLE` / `CREATE INDEX` without `ALGORITHM=` or `LOCK=` |
 
 Naming the algorithm turns a silent fallback into an error at run time:
@@ -192,6 +210,22 @@ migra generate "add email index" --template add-index
 ```
 
 Templates: `create-table`, `add-column`, `add-index`, `add-foreign-key`, `blank`
+
+The SQL is written for the `client` in `migra.json`:
+
+- `create-table`: the id column is `SERIAL` on PostgreSQL,
+  `BIGINT UNSIGNED NOT NULL AUTO_INCREMENT` on MySQL (whose `SERIAL` adds a
+  second, redundant unique index) and `INTEGER PRIMARY KEY` on SQLite (the
+  only form that numbers new rows there).
+- `add-index`: the rollback is `DROP INDEX name ON table` on MySQL, which has
+  no `DROP INDEX IF EXISTS`.
+- `add-foreign-key`: on MySQL it turns `foreign_key_checks` off around the
+  `ALTER TABLE`, so the key is added without blocking writes, with a comment
+  showing how to check the existing rows first (MySQL does not, with the
+  checks off). SQLite cannot add a foreign key to an existing table, so
+  `migra generate` refuses this template there and says why.
+- `blank`: comments only. `migra up` refuses the file until it has SQL, and
+  `migra lint` warns about it (`empty-section`).
 
 ## Configuration
 
@@ -245,7 +279,9 @@ a string counts too. `migra up` refuses such a file and names the line;
 marker alone on its line and any note on a comment line of its own.
 
 A UTF-8 byte order mark at the start of the file is ignored. A file may put
-DOWN before UP; each section ends where the other begins.
+DOWN before UP; each section ends where the other begins. End each statement
+with a semicolon. A section with only comments is refused: running it would
+record (or remove) the migration without changing anything.
 
 ```sql
 -- UP
@@ -280,6 +316,7 @@ migra-cli/
 │   │   ├── sql.ts            # Comment/quote-aware statement splitter
 │   │   ├── lint.ts           # MySQL lint rules
 │   │   ├── prompt.ts         # Confirmation prompt
+│   │   ├── errors.ts         # Error messages and --verbose
 │   │   └── connection.ts     # Knex connection manager
 │   └── templates/
 │       └── index.ts          # SQL migration templates
@@ -289,7 +326,10 @@ migra-cli/
     ├── sql.test.ts           # Statement splitter tests
     ├── lint.test.ts          # MySQL lint rule tests
     ├── lint-command.test.ts  # migra lint exit codes and output
-    └── migrator.test.ts      # Full migration lifecycle (SQLite in-memory)
+    ├── migrator.test.ts      # Full migration lifecycle (SQLite in-memory)
+    ├── templates.test.ts     # Every template for every client
+    ├── errors.test.ts        # Error messages
+    └── cli.test.ts           # The CLI entry: exit codes and error output
 ```
 
 ## License

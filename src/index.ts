@@ -13,6 +13,7 @@ import { status } from './commands/status.js';
 import { lint } from './commands/lint.js';
 import { DEFAULT_MYSQL_VERSION } from './core/lint.js';
 import { getConnection, closeConnection } from './core/connection.js';
+import { errorMessage, formatError, setVerbose } from './core/errors.js';
 import type { MigraConfig } from './types.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -31,7 +32,27 @@ function loadConfig(): MigraConfig {
 program
   .name('migra')
   .description('Database migration tool with rollback and safety checks')
-  .version(pkg.version);
+  .version(pkg.version)
+  .option('--verbose', 'Print the stack trace with an error')
+  .hook('preAction', () => setVerbose(Boolean(program.opts().verbose)));
+
+/**
+ * Run a command, print an expected failure (a refused migration, a failed
+ * statement, no connection) as one clean message, and exit 1. The stack
+ * trace is printed only with --verbose.
+ */
+function run<A extends unknown[]>(fn: (...args: A) => Promise<void> | void) {
+  return async (...args: A): Promise<void> => {
+    try {
+      await fn(...args);
+    } catch (err) {
+      console.error(chalk.red(`  ${formatError(err)}`));
+      process.exitCode = 1;
+    } finally {
+      await closeConnection();
+    }
+  };
+}
 
 program
   .command('init')
@@ -45,43 +66,45 @@ program
   .description('Generate a new migration file')
   .argument('<description>', 'Migration description (e.g. "create users table")')
   .option('-t, --template <type>', 'Template: create-table, add-column, add-index, add-foreign-key, blank', 'blank')
-  .action((description: string, opts) => {
-    const config = loadConfig();
-    generate(description, config, opts.template);
-  });
+  .action(
+    run((description: string, opts: { template: string }) => {
+      const config = loadConfig();
+      generate(description, config, opts.template);
+    })
+  );
 
 program
   .command('up')
   .description('Run all pending migrations')
   .option('-f, --force', 'Run destructive migrations without confirmation')
-  .action(async (opts) => {
-    const config = loadConfig();
-    const db = getConnection(config);
-    await up(db, config, { force: opts.force });
-    await closeConnection();
-  });
+  .action(
+    run(async (opts: { force?: boolean }) => {
+      const config = loadConfig();
+      await up(getConnection(config), config, { force: opts.force });
+    })
+  );
 
 program
   .command('down')
   .description('Rollback the last batch of migrations')
   .option('-y, --yes', 'Skip confirmation prompt')
   .option('-f, --force', 'Run destructive rollbacks without confirmation')
-  .action(async (opts) => {
-    const config = loadConfig();
-    const db = getConnection(config);
-    await down(db, config, { yes: opts.yes, force: opts.force });
-    await closeConnection();
-  });
+  .action(
+    run(async (opts: { yes?: boolean; force?: boolean }) => {
+      const config = loadConfig();
+      await down(getConnection(config), config, { yes: opts.yes, force: opts.force });
+    })
+  );
 
 program
   .command('status')
   .description('Show migration status')
-  .action(async () => {
-    const config = loadConfig();
-    const db = getConnection(config);
-    await status(db, config);
-    await closeConnection();
-  });
+  .action(
+    run(async () => {
+      const config = loadConfig();
+      await status(getConnection(config), config);
+    })
+  );
 
 program
   .command('lint')
@@ -103,11 +126,10 @@ program
         : null;
       process.exitCode = await lint(files, config, opts);
     } catch (err) {
-      const message = `Could not lint: ${(err as Error).message}`;
-      if (opts.format === 'json') console.log(JSON.stringify({ error: message }));
-      else console.error(chalk.red(`  ${message}`));
+      if (opts.format === 'json') console.log(JSON.stringify({ error: `Could not lint: ${errorMessage(err)}` }));
+      else console.error(chalk.red(`  Could not lint: ${formatError(err)}`));
       process.exitCode = 2;
     }
   });
 
-program.parse();
+await program.parseAsync();

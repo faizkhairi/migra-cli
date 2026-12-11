@@ -34,9 +34,42 @@ All notable changes to this project are documented in this file.
   checked too. On MySQL and unknown clients the SQL is also read with
   backslash escapes off, as a server in `NO_BACKSLASH_ESCAPES` mode reads it.
 - `engines.node` set to `>=20`, matching the `commander` 14 requirement.
+- The `pg` and `mysql2` drivers are now dependencies, like `better-sqlite3`.
+  A global install could not load a driver installed in the project, so
+  `migra` failed on PostgreSQL and MySQL with "Cannot find module".
+- `knex` minimum raised to 3.3.0, the version a fresh install resolves to.
+- `--verbose` on every command prints the stack trace with an error.
+- `migra lint` rule `empty-section` (warning): an UP or DOWN section with
+  only comments, which `migra up` / `migra down` refuse.
 
 ### Fixed
 
+- A migration with more than one statement in a section failed on SQLite
+  ("The supplied SQL string contains more than one statement") and on MySQL
+  unless `multipleStatements` was set. Each section now runs one statement
+  at a time, inside the same transaction; a trigger or routine body
+  (`BEGIN ... END`) stays one statement. When a statement fails, the error
+  names the file, the section, the statement's file line and the statement,
+  and on MySQL says that earlier statements may already be committed.
+- `migra generate` writes SQL for the configured client. `create-table` used
+  `SERIAL`, which gives a SQLite table a NULL id on every new row and a
+  MySQL table a redundant unique index. The `add-index` rollback used
+  `DROP INDEX IF EXISTS`, which MySQL rejects. The MySQL `add-foreign-key`
+  template now turns `foreign_key_checks` off around the `ALTER TABLE`, so
+  it does not block writes, and its rollback uses `DROP FOREIGN KEY`. On
+  SQLite, which cannot add a foreign key to an existing table, the template
+  is refused with the reason. The `blank` template has comments in each
+  section instead of nothing. Every template now passes `migra lint`.
+- Errors print one clean message and exit 1: no Node or Knex stack trace for
+  a refused connection, a failing statement or a driver that cannot load
+  (`status` used to crash with an unhandled error), and a refused
+  connection to `localhost` lists each address tried instead of an empty
+  message. `migra generate` with an unknown template now exits 1.
+- A section with only comments is refused instead of being recorded as
+  applied (or rolled back) without changing anything.
+- The README said SQLite commits some `ALTER TABLE` forms implicitly; SQLite
+  DDL is transactional. The MySQL note now says DDL commits before and after
+  each statement, which also commits the statements before it.
 - The destructive-statement check no longer fires on `DROP TABLE` (or any
   other keyword) inside a comment, or inside a string that is data (an
   `INSERT` value, a column comment).
