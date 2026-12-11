@@ -422,6 +422,7 @@ describe('adversarial: rule text that MySQL does not run', () => {
 
   it('non-atomic-ddl is silent when the second statement is only in a comment', () => {
     expect(rules('CREATE TABLE a (id INT);\n-- CREATE TABLE b (id INT);')).not.toContain('non-atomic-ddl');
+    expect(rules('CREATE TABLE a (id INT);\n/* CREATE TABLE b (id INT);')).not.toContain('non-atomic-ddl');
   });
 });
 

@@ -437,7 +437,8 @@ export function lintSql(
     findings.push({ rule, severity: RULES[rule].severity, section, line: line + lineOffset, message });
   };
 
-  const statements = splitStatements(sql, 'mysql');
+  // A statement left open by an unclosed comment can have no code at all.
+  const statements = splitStatements(sql, 'mysql').filter((s) => squash(s.code) !== '');
   for (const stmt of statements) {
     const flat = squash(stmt.code);
 
