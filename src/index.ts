@@ -9,6 +9,7 @@ import { generate } from './commands/generate.js';
 import { up } from './commands/up.js';
 import { down } from './commands/down.js';
 import { status } from './commands/status.js';
+import { lint } from './commands/lint.js';
 import { getConnection, closeConnection } from './core/connection.js';
 import type { MigraConfig } from './types.js';
 
@@ -78,6 +79,21 @@ program
     const db = getConnection(config);
     await status(db, config);
     await closeConnection();
+  });
+
+program
+  .command('lint')
+  .description('Check migrations for MySQL lock hazards and MySQL-incompatible syntax')
+  .argument('[files...]', 'Migration files to lint (default: pending migrations)')
+  .option('--mysql-version <version>', 'Target MySQL server version, x.y or x.y.z', '8.0.0')
+  .option('--format <format>', 'Output format: text or json', 'text')
+  .option('-a, --all', 'Lint every migration in migrationsDir (no database connection)')
+  .option('--ignore <rules>', 'Comma-separated rule ids to skip')
+  .action(async (files: string[], opts) => {
+    const config = existsSync('migra.json')
+      ? (JSON.parse(readFileSync('migra.json', 'utf-8')) as MigraConfig)
+      : null;
+    process.exitCode = await lint(files, config, opts);
   });
 
 program.parse();
