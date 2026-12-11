@@ -33,7 +33,6 @@ export async function up(
     }
   } catch (err) {
     spinner.fail('Migration failed');
-    console.error(chalk.red(`  ${(err as Error).message}`));
-    process.exit(1);
+    throw err;
   }
 }

@@ -9,6 +9,7 @@ import {
   getPendingFiles,
   dialectOf,
   DestructiveMigrationError,
+  MigrationStatementError,
 } from '../src/core/migrator.js';
 
 const TEST_DIR = join(process.cwd(), '.test-migrations');
@@ -322,5 +323,116 @@ describe('a file written DOWN first', () => {
     await migrateUp(db, TEST_DIR);
     await migrateDown(db, TEST_DIR, { force: true });
     expect(await db.schema.hasTable('a')).toBe(false);
+  });
+});
+
+describe('statement by statement', () => {
+  const tables = async () =>
+    (await db.raw("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite%' ORDER BY name"))
+      .map((r: { name: string }) => r.name);
+  const recorded = async () => (await db('migra_migrations').select('name')).map((r) => r.name);
+
+  it('applies and rolls back sections with several statements', async () => {
+    writeMigration(
+      '001_two.sql',
+      'CREATE TABLE a (id INTEGER PRIMARY KEY);\nCREATE TABLE b (id INTEGER PRIMARY KEY);',
+      'DROP TABLE b;\nDROP TABLE a;'
+    );
+    await migrateUp(db, TEST_DIR);
+    expect(await tables()).toEqual(['a', 'b', 'migra_migrations']);
+    expect(await recorded()).toEqual(['001_two.sql']);
+
+    await migrateDown(db, TEST_DIR, { force: true });
+    expect(await tables()).toEqual(['migra_migrations']);
+    expect(await recorded()).toEqual([]);
+  });
+
+  it('names the failing statement and its file line, and applies nothing of the file', async () => {
+    writeMigration(
+      '001_bad.sql',
+      'CREATE TABLE ok_one (id INTEGER PRIMARY KEY);\n\nCREATE TABLE bad (id INTEGER PRIMARY KEY,,);',
+      'DROP TABLE ok_one;'
+    );
+    const err = await migrateUp(db, TEST_DIR).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(MigrationStatementError);
+    const message = (err as Error).message;
+    expect(message).toMatch(/^'001_bad\.sql' UP failed at line 4: .*syntax error/);
+    expect(message).toContain('Statement: CREATE TABLE bad (id INTEGER PRIMARY KEY,,)');
+    // Knex's copy of the SQL in front of the driver message is dropped.
+    expect(message.split('CREATE TABLE bad')).toHaveLength(2);
+    expect(message).not.toContain('MySQL commits');
+    expect(await tables()).toEqual(['migra_migrations']);
+    expect(await recorded()).toEqual([]);
+  });
+
+  it('names the DOWN line when a rollback statement fails, and keeps the record', async () => {
+    writeMigration('001_a.sql', 'CREATE TABLE a (id INTEGER);', 'DROP TABLE a;\nDROP TABLE missing;');
+    await migrateUp(db, TEST_DIR);
+    await expect(migrateDown(db, TEST_DIR, { force: true })).rejects.toThrow(
+      /^'001_a\.sql' DOWN failed at line 6: no such table: missing/
+    );
+    expect(await tables()).toEqual(['a', 'migra_migrations']);
+    expect(await recorded()).toEqual(['001_a.sql']);
+  });
+
+  it('runs a SQLite trigger whose body holds semicolons', async () => {
+    writeMigration(
+      '001_trigger.sql',
+      [
+        'CREATE TABLE t (id INTEGER PRIMARY KEY);',
+        'CREATE TABLE n (c INTEGER);',
+        'INSERT INTO n (c) VALUES (0);',
+        'CREATE TRIGGER t_ai AFTER INSERT ON t',
+        'BEGIN',
+        '  UPDATE n SET c = c + 1;',
+        '  UPDATE n SET c = c + 10;',
+        'END;',
+      ].join('\n'),
+      'DROP TRIGGER t_ai;\nDROP TABLE n;\nDROP TABLE t;'
+    );
+    await migrateUp(db, TEST_DIR);
+    await db('t').insert({ id: 1 });
+    expect((await db('n').first()).c).toBe(11);
+  });
+
+  it('refuses an UP section that has only comments, and records nothing', async () => {
+    writeMigration('001_blank.sql', '-- Write the SQL here.', 'DROP TABLE a;');
+    await expect(migrateUp(db, TEST_DIR)).rejects.toThrow(
+      "Refusing to run '001_blank.sql': its UP section has no SQL statements, only comments."
+    );
+    expect(await recorded()).toEqual([]);
+  });
+
+  it('refuses a DOWN section that has only comments, and keeps the record', async () => {
+    writeMigration('001_a.sql', 'CREATE TABLE a (id INTEGER);', '-- cannot be undone');
+    await migrateUp(db, TEST_DIR);
+    await expect(migrateDown(db, TEST_DIR, { force: true })).rejects.toThrow(
+      /its DOWN section has no SQL statements/
+    );
+    expect(await recorded()).toEqual(['001_a.sql']);
+    expect(await tables()).toEqual(['a', 'migra_migrations']);
+  });
+});
+
+describe('MigrationStatementError', () => {
+  const stmt = { text: 'ALTER TABLE t ADD c INT', code: 'ALTER TABLE t ADD c INT', line: 2 };
+
+  it('warns that MySQL may have committed the statements before a failing one', () => {
+    const e = new MigrationStatementError('001_a.sql', 'up', stmt, 9, 1, 'mysql', new Error('boom'));
+    expect(e.message).toContain("'001_a.sql' UP failed at line 9: boom");
+    expect(e.message).toContain('statements before line 9 may be applied');
+  });
+
+  it('gives no such warning for the first statement, or on another database', () => {
+    expect(new MigrationStatementError('a', 'up', stmt, 2, 0, 'mysql', new Error('x')).message).not.toContain('MySQL');
+    expect(new MigrationStatementError('a', 'up', stmt, 2, 1, 'postgres', new Error('x')).message).not.toContain('MySQL');
+  });
+
+  it('shows the first line of a long statement, and keeps the driver error as the cause', () => {
+    const cause = new Error('bad');
+    const long = { ...stmt, text: `CREATE TABLE t (\n  ${'c INT, '.repeat(3)}d INT\n)` };
+    const e = new MigrationStatementError('a', 'down', long, 3, 0, 'sqlite', cause);
+    expect(e.message).toContain('Statement: CREATE TABLE t ( ...');
+    expect(e.cause).toBe(cause);
   });
 });

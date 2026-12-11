@@ -282,8 +282,23 @@ export function splitStatements(
   dialect: SqlDialect = 'generic',
   opts: ScanOptions = {}
 ): SqlStatement[] {
+  return segments(sql, dialect, opts).parts.map((p) => p.stmt);
+}
+
+interface Segment {
+  stmt: SqlStatement;
+  /** Offsets of the trimmed statement in the input. */
+  start: number;
+  end: number;
+}
+
+function segments(
+  sql: string,
+  dialect: SqlDialect,
+  opts: ScanOptions
+): { masked: string; parts: Segment[] } {
   const { masked, ends, open } = scan(sql, dialect, opts);
-  const statements: SqlStatement[] = [];
+  const parts: Segment[] = [];
   const bounds = [...ends, masked.length];
   let start = 0;
   // Incremental line count: newlines before offset `counted` are in `line`.
@@ -303,12 +318,66 @@ export function splitStatements(
       for (; counted < s; counted++) if (masked[counted] === '\n') line++;
       const stmt: SqlStatement = { text: sql.slice(s, e), code: masked.slice(s, e), line };
       if (last) stmt.open = true;
-      statements.push(stmt);
+      parts.push({ stmt, start: s, end: e });
     }
     start = end + 1;
   }
 
-  return statements;
+  return { masked, parts };
+}
+
+// A statement that can hold a BEGIN ... END body: a MySQL or SQLite trigger,
+// a MySQL procedure, function or event, a PostgreSQL BEGIN ATOMIC routine.
+const COMPOUND_HEADER = /^CREATE\b.*?\b(?:TRIGGER|PROCEDURE|FUNCTION|EVENT)\b/is;
+// END IF, END LOOP, END WHILE and END REPEAT close blocks that are not
+// counted; END CASE closes a CASE statement, a bare END a CASE expression.
+const BLOCK_WORD = /\b(?:END(?:\s+(IF|LOOP|WHILE|REPEAT|CASE)\b)?|BEGIN|CASE)\b/gi;
+
+/** BEGIN and CASE openings minus the ENDs that close them, in masked code. */
+function blockDepth(code: string): number {
+  let depth = 0;
+  for (const m of code.matchAll(BLOCK_WORD)) {
+    if (m[0].slice(0, 3).toUpperCase() !== 'END') depth++;
+    else if (!m[1] || m[1].toUpperCase() === 'CASE') depth--;
+  }
+  return depth;
+}
+
+/**
+ * The statements to send to the server one at a time, in order: the
+ * statements of `splitStatements`, without those that are only comments,
+ * and with a trigger or routine body kept whole. Its inner semicolons do not
+ * end the statement until the END that closes its BEGIN.
+ */
+export function executableStatements(
+  sql: string,
+  dialect: SqlDialect = 'generic'
+): SqlStatement[] {
+  const { masked, parts } = segments(sql, dialect, {});
+  const out: SqlStatement[] = [];
+  let i = 0;
+  while (i < parts.length) {
+    const first = parts[i++];
+    let last = first;
+    if (COMPOUND_HEADER.test(squash(first.stmt.code))) {
+      let depth = blockDepth(first.stmt.code);
+      while (depth > 0 && i < parts.length) {
+        last = parts[i++];
+        depth += blockDepth(last.stmt.code);
+      }
+    }
+    const stmt: SqlStatement =
+      last === first
+        ? first.stmt
+        : {
+            text: sql.slice(first.start, last.end),
+            code: masked.slice(first.start, last.end),
+            line: first.stmt.line,
+          };
+    if (last.stmt.open) stmt.open = true;
+    if (squash(stmt.code) !== '' || stmt.open) out.push(stmt);
+  }
+  return out;
 }
 
 /**

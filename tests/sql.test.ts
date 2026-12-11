@@ -5,6 +5,7 @@ import {
   dialectForClient,
   splitTopLevel,
   alterTableClauses,
+  executableStatements,
 } from '../src/core/sql.js';
 
 describe('splitStatements', () => {
@@ -205,5 +206,73 @@ describe('splitStatements: backslash escape override', () => {
     expect(
       splitStatements(sql, 'mysql', { backslashEscapes: false }).map((s) => s.text)
     ).toEqual([String.raw`SELECT 'a\'`, 'SELECT 2']);
+  });
+});
+
+describe('executableStatements', () => {
+  const texts = (sql: string, dialect: Parameters<typeof executableStatements>[1]) =>
+    executableStatements(sql, dialect).map((s) => [s.line, s.text]);
+
+  it('returns each statement with its line, and drops the ones that are only comments', () => {
+    const sql = '-- note\nCREATE TABLE a (id INT);\n\n/* gone; */\nCREATE TABLE b (id INT);\n-- trailing;';
+    expect(texts(sql, 'sqlite')).toEqual([
+      [2, 'CREATE TABLE a (id INT)'],
+      [5, 'CREATE TABLE b (id INT)'],
+    ]);
+  });
+
+  it('returns nothing for a section of comments', () => {
+    expect(executableStatements('-- Write the SQL here.\n/* and here; */', 'mysql')).toEqual([]);
+  });
+
+  it('keeps a SQLite trigger body whole, then splits the next statement', () => {
+    const trigger =
+      "CREATE TRIGGER t_ai AFTER INSERT ON t\nBEGIN\n  UPDATE c SET n = n + 1;\n  INSERT INTO log (msg) VALUES ('end;');\nEND";
+    expect(texts(`${trigger};\nCREATE INDEX i ON t (id);`, 'sqlite')).toEqual([
+      [1, trigger],
+      [6, 'CREATE INDEX i ON t (id)'],
+    ]);
+  });
+
+  it('keeps a MySQL procedure whole across IF, CASE, labels and nested blocks', () => {
+    const proc = [
+      'CREATE DEFINER=`app`@`%` PROCEDURE p(IN x INT)',
+      'BEGIN',
+      '  DECLARE y INT DEFAULT 0;',
+      '  IF x > 0 THEN SET y = 1; END IF;',
+      '  CASE x WHEN 1 THEN SET y = 2; ELSE SET y = 3; END CASE;',
+      '  SET y = CASE WHEN x > 5 THEN 9 ELSE y END;',
+      '  inner_block: BEGIN SELECT y; END inner_block;',
+      '  WHILE y > 0 DO SET y = y - 1; END WHILE;',
+      'END',
+    ].join('\n');
+    expect(texts(`${proc};\nSELECT 1;`, 'mysql')).toEqual([
+      [1, proc],
+      [10, 'SELECT 1'],
+    ]);
+  });
+
+  it('keeps a PostgreSQL BEGIN ATOMIC routine whole', () => {
+    const fn = 'CREATE FUNCTION f() RETURNS int LANGUAGE sql\nBEGIN ATOMIC\n  SELECT 1;\n  SELECT 2;\nEND';
+    expect(texts(`${fn};\nSELECT 3;`, 'postgres')).toEqual([
+      [1, fn],
+      [6, 'SELECT 3'],
+    ]);
+  });
+
+  it('does not join the statements after a table with a column named event', () => {
+    const sql = 'CREATE TABLE e (event INT, trigger_id INT);\nCREATE TABLE f (id INT);';
+    expect(texts(sql, 'mysql')).toEqual([
+      [1, 'CREATE TABLE e (event INT, trigger_id INT)'],
+      [2, 'CREATE TABLE f (id INT)'],
+    ]);
+  });
+
+  it('ignores BEGIN and END inside the strings and comments of a trigger', () => {
+    const trigger = "CREATE TRIGGER t BEFORE DELETE ON a\nBEGIN\n  SELECT 'begin'; -- end\nEND";
+    expect(texts(`${trigger};\nSELECT 2;`, 'sqlite')).toEqual([
+      [1, trigger],
+      [5, 'SELECT 2'],
+    ]);
   });
 });

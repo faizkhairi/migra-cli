@@ -11,6 +11,7 @@ import {
   type LintFinding,
 } from '../core/lint.js';
 import { dialectForClient } from '../core/sql.js';
+import { errorMessage } from '../core/errors.js';
 import type { MigraConfig } from '../types.js';
 
 export interface LintCommandOptions {
@@ -89,11 +90,7 @@ export async function lint(
       const pending = await getPendingFiles(db, config.migrationsDir);
       targets = pending.map((f) => join(config.migrationsDir, f));
     } catch (err) {
-      const message = (err as Error).message;
-      const driver = /Cannot find module '([^']+)'/.exec(message);
-      const detail = driver
-        ? `database driver '${driver[1]}' is not installed`
-        : message.split('\n')[0];
+      const detail = errorMessage(err).split('\n')[0].replace(/\.$/, '');
       return fail(
         `Could not read applied migrations (${detail}). Pass --all to lint every file without a database, or name the files.`
       );

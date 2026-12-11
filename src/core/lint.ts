@@ -13,7 +13,7 @@
  */
 
 import { parseMigration } from './parser.js';
-import { alterTableClauses, splitStatements, splitTopLevel, squash, type SqlStatement } from './sql.js';
+import { alterTableClauses, executableStatements, splitStatements, splitTopLevel, squash, type SqlStatement } from './sql.js';
 
 export type Severity = 'error' | 'warning' | 'info';
 export type Section = 'up' | 'down';
@@ -83,7 +83,11 @@ export const RULES: Record<string, { severity: Severity; summary: string }> = {
   },
   'non-atomic-ddl': {
     severity: 'warning',
-    summary: 'MySQL commits at every DDL statement, so a multi-statement migration is not atomic',
+    summary: 'MySQL commits before and after every DDL statement, so a multi-statement migration is not atomic',
+  },
+  'empty-section': {
+    severity: 'warning',
+    summary: 'An UP or DOWN section with only comments, as in a new blank template: `migra up` or `migra down` refuses it until it has SQL',
   },
   'missing-down-section': {
     severity: 'warning',
@@ -482,7 +486,7 @@ export function lintSql(
     emit(
       'non-atomic-ddl',
       work[0].line,
-      `${work.length} statements, ${ddl.length} of them DDL: MySQL commits implicitly at each DDL statement, so if a later statement fails the earlier ones stay applied and the migration is not recorded. Prefer one DDL statement per migration.`
+      `${work.length} statements, ${ddl.length} of them DDL: MySQL commits implicitly before and after each DDL statement, so if a later statement fails, the statements up to the last DDL one stay applied and the migration is not recorded. Prefer one DDL statement per migration.`
     );
   }
 
@@ -505,28 +509,37 @@ export function lintMigration(content: string, opts: LintOptions = {}): LintFind
       });
     }
   }
-  if (parsed.up) {
-    findings.push(...lintSql(parsed.up, 'up', parsed.upLine - 1, opts));
-  } else if (!ignore.has('missing-up-section')) {
-    findings.push({
-      rule: 'missing-up-section',
-      severity: RULES['missing-up-section'].severity,
-      section: 'up',
-      line: 1,
-      message:
-        'No UP section: the file needs a line that is only `-- UP`, followed by SQL. `migra up` refuses it, and nothing in it was linted.',
-    });
-  }
-  if (parsed.down) {
-    findings.push(...lintSql(parsed.down, 'down', parsed.downLine - 1, opts));
-  } else if (!ignore.has('missing-down-section')) {
-    findings.push({
-      rule: 'missing-down-section',
-      severity: RULES['missing-down-section'].severity,
-      section: 'down',
-      line: 1,
-      message: 'No DOWN section: `migra down` refuses to roll this migration back.',
-    });
+  const sections = [
+    { section: 'up' as const, sql: parsed.up, line: parsed.upLine, marker: parsed.upMarkerLine },
+    { section: 'down' as const, sql: parsed.down, line: parsed.downLine, marker: parsed.downMarkerLine },
+  ];
+  for (const s of sections) {
+    const word = s.section.toUpperCase();
+    if (!s.marker) {
+      const rule = s.section === 'up' ? 'missing-up-section' : 'missing-down-section';
+      if (ignore.has(rule)) continue;
+      findings.push({
+        rule,
+        severity: RULES[rule].severity,
+        section: s.section,
+        line: 1,
+        message:
+          s.section === 'up'
+            ? 'No UP section: the file needs a line that is only `-- UP`, followed by SQL. `migra up` refuses it, and nothing in it was linted.'
+            : 'No DOWN section: `migra down` refuses to roll this migration back.',
+      });
+    } else if (executableStatements(s.sql, 'mysql').length === 0) {
+      if (ignore.has('empty-section')) continue;
+      findings.push({
+        rule: 'empty-section',
+        severity: RULES['empty-section'].severity,
+        section: s.section,
+        line: s.marker,
+        message: `The ${word} section has no SQL statements, only comments or blank lines: \`migra ${s.section}\` refuses to run it until it has some.`,
+      });
+    } else {
+      findings.push(...lintSql(s.sql, s.section, s.line - 1, opts));
+    }
   }
   return findings;
 }

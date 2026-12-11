@@ -3,8 +3,9 @@ import { join } from 'node:path';
 import type { Knex } from 'knex';
 import { parseMigration } from './parser.js';
 import { checkSafety, type SafetyWarning } from './safety.js';
-import { dialectForClient, type SqlDialect } from './sql.js';
+import { dialectForClient, executableStatements, type SqlDialect, type SqlStatement } from './sql.js';
 import { ensureMigrationsTable } from './connection.js';
+import { errorMessage } from './errors.js';
 import type { MigrationRecord } from '../types.js';
 
 export interface MigrationResult {
@@ -62,6 +63,76 @@ async function guardDestructive(
     `Refusing to run '${file}': contains destructive statement(s) (${labels}). ` +
       'Pass --force to run anyway, or run interactively to confirm.'
   );
+}
+
+/**
+ * Thrown when a statement of a migration fails on the server. The message
+ * names the file, the section, the statement's file line and the statement.
+ */
+export class MigrationStatementError extends Error {
+  readonly file: string;
+  readonly line: number;
+
+  constructor(
+    file: string,
+    section: 'up' | 'down',
+    stmt: SqlStatement,
+    line: number,
+    index: number,
+    dialect: SqlDialect,
+    cause: unknown
+  ) {
+    let detail = errorMessage(cause);
+    // Knex puts the SQL in front of the driver's message: it is shown below.
+    if (detail.startsWith(`${stmt.text} - `)) detail = detail.slice(stmt.text.length + 3);
+    const [head, ...rest] = stmt.text.split(/\r?\n/);
+    const preview =
+      head.length > 100 ? `${head.slice(0, 100)} ...` : rest.length > 0 ? `${head} ...` : head;
+    let message =
+      `'${file}' ${section.toUpperCase()} failed at line ${line}: ${detail}\n` +
+      `  Statement: ${preview}`;
+    if (dialect === 'mysql' && index > 0) {
+      message +=
+        '\n  MySQL commits implicitly before and after each DDL statement, so the statements before ' +
+        `line ${line} may be applied. The migration is not recorded: check the schema before running it again.`;
+    }
+    super(message, { cause });
+    this.name = 'MigrationStatementError';
+    this.file = file;
+    this.line = line;
+  }
+}
+
+/**
+ * The statements of a section, refusing a section with none (only comments):
+ * running it would record or remove the migration without changing anything.
+ */
+function statementsOf(file: string, section: 'up' | 'down', sql: string, dialect: SqlDialect): SqlStatement[] {
+  const statements = executableStatements(sql, dialect);
+  if (statements.length === 0) {
+    throw new Error(
+      `Refusing to run '${file}': its ${section.toUpperCase()} section has no SQL statements, only comments.`
+    );
+  }
+  return statements;
+}
+
+/** Run the statements one at a time, so no driver needs multi-statement support. */
+async function runStatements(
+  trx: Knex.Transaction,
+  file: string,
+  section: 'up' | 'down',
+  statements: SqlStatement[],
+  lineOffset: number,
+  dialect: SqlDialect
+): Promise<void> {
+  for (const [index, stmt] of statements.entries()) {
+    try {
+      await trx.raw(stmt.text);
+    } catch (err) {
+      throw new MigrationStatementError(file, section, stmt, stmt.line + lineOffset, index, dialect, err);
+    }
+  }
 }
 
 /**
@@ -128,21 +199,23 @@ export async function migrateUp(
 
   for (const file of pending) {
     const content = readFileSync(join(migrationsDir, file), 'utf-8');
-    const { up, upLine, ambiguousMarkers } = parseMigration(content);
+    const { up, upLine, upMarkerLine, ambiguousMarkers } = parseMigration(content);
     assertNoAmbiguousMarkers(file, ambiguousMarkers);
 
-    if (!up) {
+    if (!upMarkerLine) {
       throw new Error(`No UP section found in ${file}`);
     }
 
+    const dialect = dialectOf(db);
+    const statements = statementsOf(file, 'up', up, dialect);
     const safetyWarnings = checkSafety(up, {
-      dialect: dialectOf(db),
+      dialect,
       lineOffset: upLine - 1,
     });
     await guardDestructive(file, safetyWarnings, opts);
 
     await db.transaction(async (trx) => {
-      await trx.raw(up);
+      await runStatements(trx, file, 'up', statements, upLine - 1, dialect);
       await trx('migra_migrations').insert({ name: file, batch });
     });
 
@@ -174,26 +247,28 @@ export async function migrateDown(
   for (const record of toRollback) {
     const filePath = join(migrationsDir, record.name);
     const content = readFileSync(filePath, 'utf-8');
-    const { down, downLine, ambiguousMarkers } = parseMigration(content);
+    const { down, downLine, downMarkerLine, ambiguousMarkers } = parseMigration(content);
     // Only a marker-like line inside DOWN (or a missing DOWN) changes what
     // rolls back; one in UP must not block rolling back an applied file.
     assertNoAmbiguousMarkers(
       record.name,
-      down ? ambiguousMarkers.filter((m) => m.line >= downLine) : ambiguousMarkers
+      downMarkerLine ? ambiguousMarkers.filter((m) => m.line >= downMarkerLine) : ambiguousMarkers
     );
 
-    if (!down) {
+    if (!downMarkerLine) {
       throw new Error(`No DOWN section found in ${record.name}`);
     }
 
+    const dialect = dialectOf(db);
+    const statements = statementsOf(record.name, 'down', down, dialect);
     const safetyWarnings = checkSafety(down, {
-      dialect: dialectOf(db),
+      dialect,
       lineOffset: downLine - 1,
     });
     await guardDestructive(record.name, safetyWarnings, opts);
 
     await db.transaction(async (trx) => {
-      await trx.raw(down);
+      await runStatements(trx, record.name, 'down', statements, downLine - 1, dialect);
       await trx('migra_migrations').where('id', record.id).del();
     });
 

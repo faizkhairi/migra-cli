@@ -41,7 +41,6 @@ export async function down(
     }
   } catch (err) {
     spinner.fail('Rollback failed');
-    console.error(chalk.red(`  ${(err as Error).message}`));
-    process.exit(1);
+    throw err;
   }
 }
