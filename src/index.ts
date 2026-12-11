@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
 import { Command } from 'commander';
+import chalk from 'chalk';
 import { readFileSync, existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
@@ -10,6 +11,7 @@ import { up } from './commands/up.js';
 import { down } from './commands/down.js';
 import { status } from './commands/status.js';
 import { lint } from './commands/lint.js';
+import { DEFAULT_MYSQL_VERSION } from './core/lint.js';
 import { getConnection, closeConnection } from './core/connection.js';
 import type { MigraConfig } from './types.js';
 
@@ -85,15 +87,24 @@ program
   .command('lint')
   .description('Check migrations for MySQL lock hazards and MySQL-incompatible syntax')
   .argument('[files...]', 'Migration files to lint (default: pending migrations)')
-  .option('--mysql-version <version>', 'Target MySQL server version, x.y or x.y.z', '8.0.0')
+  .option('--mysql-version <version>', 'Target MySQL server version, x.y or x.y.z', DEFAULT_MYSQL_VERSION)
   .option('--format <format>', 'Output format: text or json', 'text')
   .option('-a, --all', 'Lint every migration in migrationsDir (no database connection)')
   .option('--ignore <rules>', 'Comma-separated rule ids to skip')
   .action(async (files: string[], opts) => {
-    const config = existsSync('migra.json')
-      ? (JSON.parse(readFileSync('migra.json', 'utf-8')) as MigraConfig)
-      : null;
-    process.exitCode = await lint(files, config, opts);
+    // Exit 1 means error findings, so anything that stops the lint from
+    // running at all (an unreadable migra.json, say) must exit 2.
+    try {
+      const config = existsSync('migra.json')
+        ? (JSON.parse(readFileSync('migra.json', 'utf-8')) as MigraConfig)
+        : null;
+      process.exitCode = await lint(files, config, opts);
+    } catch (err) {
+      const message = `Could not lint: ${(err as Error).message}`;
+      if (opts.format === 'json') console.log(JSON.stringify({ error: message }));
+      else console.error(chalk.red(`  ${message}`));
+      process.exitCode = 2;
+    }
   });
 
 program.parse();

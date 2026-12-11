@@ -1,5 +1,5 @@
 import chalk from 'chalk';
-import { existsSync, readFileSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { getConnection, closeConnection } from '../core/connection.js';
 import { getMigrationFiles, getPendingFiles } from '../core/migrator.js';
@@ -53,15 +53,26 @@ export async function lint(
   } catch (err) {
     return fail((err as Error).message);
   }
-  const unknown = ignore.filter((r) => !(r in RULES));
+  const unknown = ignore.filter((r) => !Object.prototype.hasOwnProperty.call(RULES, r));
   if (unknown.length > 0) {
     return fail(`Unknown rule(s) in --ignore: ${unknown.join(', ')}. Rules: ${Object.keys(RULES).join(', ')}.`);
   }
 
+  if (files.length > 0 && opts.all) {
+    return fail('Pass either --all or file names, not both.');
+  }
+
+  const empty = { errors: 0, warnings: 0, info: 0 };
+
   if (config && dialectForClient(config.client) !== 'mysql') {
     const note = `migra lint rules cover MySQL only; client '${config.client}' has no lint rules. Nothing was checked.`;
-    if (json) console.log(JSON.stringify({ client: config.client, mysqlOnly: true, message: note, files: [], findings: [] }));
-    else console.log(chalk.dim(`  ${note}`));
+    if (json) {
+      console.log(
+        JSON.stringify({ mysqlVersion, files: [], findings: [], summary: empty, client: config.client, mysqlOnly: true, message: note })
+      );
+    } else {
+      console.log(chalk.dim(`  ${note}`));
+    }
     return 0;
   }
 
@@ -92,15 +103,20 @@ export async function lint(
   }
 
   if (targets.length === 0) {
-    if (json) console.log(JSON.stringify({ mysqlVersion, files: [], findings: [] }));
+    if (json) console.log(JSON.stringify({ mysqlVersion, files: [], findings: [], summary: empty }));
     else console.log(chalk.dim('  No migrations to lint'));
     return 0;
   }
 
   const results: FileFindings[] = [];
   for (const file of targets) {
-    if (!existsSync(file)) return fail(`File not found: ${file}`);
-    const content = readFileSync(file, 'utf-8');
+    let content: string;
+    try {
+      if (!statSync(file).isFile()) return fail(`Not a file: ${file}`);
+      content = readFileSync(file, 'utf-8');
+    } catch {
+      return fail(`File not found or not readable: ${file}`);
+    }
     results.push({ file, findings: lintMigration(content, { mysqlVersion, ignore }) });
   }
 

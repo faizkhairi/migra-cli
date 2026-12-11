@@ -46,12 +46,14 @@ describe('blocking-drop-primary-key', () => {
     expect(hazards('ALTER TABLE t DROP PRIMARY KEY, ADD PRIMARY KEY (a, b)')).toEqual(['table-rebuild']);
   });
 
-  it('stays silent when ALGORITHM=INPLACE makes the server refuse', () => {
-    expect(hazards('ALTER TABLE t DROP PRIMARY KEY, ALGORITHM=INPLACE')).toEqual([]);
+  it('reports a refusal when ALGORITHM=INPLACE makes the server reject the statement', () => {
+    const f = lintSql('ALTER TABLE t DROP PRIMARY KEY, ALGORITHM=INPLACE', 'up', 0);
+    expect(f.map((x) => x.rule)).toEqual(['blocking-drop-primary-key']);
+    expect(f[0].message).toMatch(/^MySQL refuses this statement as written \(ALGORITHM=INPLACE\)/);
   });
 
-  it('still fires with an explicit ALGORITHM=COPY', () => {
-    expect(hazards('ALTER TABLE t DROP PRIMARY KEY, ALGORITHM=COPY')).toEqual(['blocking-drop-primary-key']);
+  it('leaves an explicit ALGORITHM=COPY to explicit-blocking-ddl', () => {
+    expect(hazards('ALTER TABLE t DROP PRIMARY KEY, ALGORITHM=COPY')).toEqual(['explicit-blocking-ddl']);
   });
 });
 
@@ -97,8 +99,10 @@ describe('blocking-convert-charset', () => {
     expect(hazards('ALTER TABLE t DEFAULT CHARACTER SET utf8mb4')).toEqual([]);
   });
 
-  it('is silent with LOCK=NONE (the server refuses instead)', () => {
-    expect(hazards('ALTER TABLE t CONVERT TO CHARACTER SET utf8mb4, LOCK=NONE')).toEqual([]);
+  it('reports a refusal with LOCK=NONE (the server rejects the statement)', () => {
+    const f = lintSql('ALTER TABLE t CONVERT TO CHARACTER SET utf8mb4, LOCK=NONE', 'up', 0);
+    expect(f.map((x) => x.rule)).toEqual(['blocking-convert-charset']);
+    expect(f[0].message).toMatch(/refuses this statement as written \(LOCK=NONE\)/);
   });
 });
 
@@ -265,7 +269,11 @@ describe('lintSql options', () => {
   ADD FOREIGN KEY (x) REFERENCES y (id), CONVERT TO CHARSET utf8mb4, ADD FULLTEXT (b),
   MODIFY d INT, ROW_FORMAT=DYNAMIC;
 CREATE TABLE z (id INT);`;
-    const ids = new Set(lintSql(sql, 'up', 0).map((f) => f.rule));
+    const ids = new Set([
+      ...lintSql(sql, 'up', 0).map((f) => f.rule),
+      ...lintSql('ALTER TABLE t ADD INDEX i (c), ALGORITHM=COPY', 'up', 0).map((f) => f.rule),
+      ...lintMigration('SELECT 1;').map((f) => f.rule),
+    ]);
     expect([...ids].sort()).toEqual(Object.keys(RULES).sort());
   });
 });
@@ -283,6 +291,163 @@ ALTER TABLE t ADD PRIMARY KEY (id), ALGORITHM=INPLACE;`;
       ['up', 3, 'blocking-drop-primary-key'],
       ['up', 3, 'no-algorithm-lock'],
       ['down', 6, 'table-rebuild'],
+    ]);
+  });
+});
+
+describe('explicit-blocking-ddl', () => {
+  it('flags ALGORITHM=COPY, LOCK=SHARED and LOCK=EXCLUSIVE as errors', () => {
+    expect(hazards('ALTER TABLE t ADD INDEX i (c), ALGORITHM=COPY')).toEqual(['explicit-blocking-ddl']);
+    expect(hazards('ALTER TABLE t ADD COLUMN c INT, ALGORITHM=COPY')).toEqual(['explicit-blocking-ddl']);
+    expect(hazards('ALTER TABLE t ADD INDEX i (c), LOCK=SHARED')).toEqual(['explicit-blocking-ddl']);
+    expect(hazards('CREATE INDEX i ON t (c) LOCK=EXCLUSIVE')).toEqual(['explicit-blocking-ddl']);
+    const f = lintSql('ALTER TABLE t FORCE, ALGORITHM=COPY', 'up', 0);
+    expect(f.map((x) => [x.rule, x.severity])).toEqual([['explicit-blocking-ddl', 'error']]);
+  });
+
+  it('is not triggered by DEFAULT, NONE, INPLACE or INSTANT', () => {
+    for (const hint of ['ALGORITHM=DEFAULT', 'LOCK=DEFAULT', 'LOCK=NONE', 'ALGORITHM=INPLACE', 'ALGORITHM=INSTANT']) {
+      expect(rules(`ALTER TABLE t ADD INDEX i (c), ${hint}`)).not.toContain('explicit-blocking-ddl');
+    }
+  });
+
+  it('reports the operation once: no second per-operation error under COPY', () => {
+    expect(hazards('ALTER TABLE t CONVERT TO CHARSET utf8mb4, ALGORITHM=COPY')).toEqual(['explicit-blocking-ddl']);
+    expect(hazards('ALTER TABLE t MODIFY c BIGINT, ALGORITHM=COPY')).toEqual(['explicit-blocking-ddl']);
+  });
+
+  it('ignores the words inside a comment or a string', () => {
+    expect(rules("ALTER TABLE t ADD INDEX i (c) /* ALGORITHM=COPY */, LOCK=NONE")).toEqual([]);
+    expect(rules("ALTER TABLE t COMMENT = 'LOCK=SHARED', LOCK=NONE")).toEqual([]);
+  });
+});
+
+describe('refusals: the server rejects the statement as written', () => {
+  const refusal = (sql: string, rule: string) => {
+    const f = lintSql(sql, 'up', 0, { mysqlVersion: '8.0.35' }).filter((x) => x.rule === rule);
+    expect(f).toHaveLength(1);
+    expect(f[0].severity).toBe('error');
+    expect(f[0].message).toMatch(/^MySQL refuses this statement as written/);
+  };
+
+  it('ADD FOREIGN KEY with checks on and ALGORITHM=INPLACE', () => {
+    refusal('ALTER TABLE o ADD FOREIGN KEY (u) REFERENCES users (id), ALGORITHM=INPLACE', 'blocking-add-foreign-key');
+  });
+  it('DROP PRIMARY KEY alone with ALGORITHM=INSTANT', () => {
+    refusal('ALTER TABLE t DROP PRIMARY KEY, ALGORITHM=INSTANT', 'blocking-drop-primary-key');
+  });
+  it('FULLTEXT with LOCK=NONE, on ALTER TABLE and CREATE INDEX', () => {
+    refusal('ALTER TABLE t ADD FULLTEXT INDEX f (b), LOCK=NONE', 'blocking-fulltext-index');
+    refusal('CREATE FULLTEXT INDEX f ON t (b) LOCK=NONE', 'blocking-fulltext-index');
+  });
+  it('AUTO_INCREMENT column with ALGORITHM=INSTANT', () => {
+    refusal('ALTER TABLE t ADD COLUMN id2 INT AUTO_INCREMENT UNIQUE, ALGORITHM=INSTANT', 'blocking-auto-increment-column');
+  });
+  it('INPLACE does not make CONVERT, FULLTEXT or AUTO_INCREMENT refuse (they run in place, blocking)', () => {
+    const f = lintSql('ALTER TABLE t CONVERT TO CHARSET utf8mb4, ALGORITHM=INPLACE', 'up', 0);
+    expect(f.find((x) => x.rule === 'blocking-convert-charset')?.message).not.toMatch(/refuses/);
+  });
+});
+
+describe('table-rebuild with an explicit algorithm', () => {
+  it('ADD COLUMN and DROP COLUMN rebuild under ALGORITHM=INPLACE on any version', () => {
+    expect(hazards('ALTER TABLE t ADD COLUMN c INT, ALGORITHM=INPLACE', '8.0.35')).toEqual(['table-rebuild']);
+    expect(hazards('ALTER TABLE t DROP COLUMN c, ALGORITHM=INPLACE', '8.4.0')).toEqual(['table-rebuild']);
+    expect(hazards('ALTER TABLE t ADD COLUMN c INT, ALGORITHM=INSTANT', '8.4.0')).toEqual([]);
+  });
+
+  it('does not read a column named first or after as a position', () => {
+    expect(hazards('ALTER TABLE t ADD COLUMN first INT', '8.0.28')).toEqual([]);
+    expect(hazards('ALTER TABLE t ADD COLUMN after VARCHAR(10)', '8.0.28')).toEqual([]);
+    expect(hazards('ALTER TABLE t ADD COLUMN c INT FIRST', '8.0.28')).toEqual(['table-rebuild']);
+    expect(hazards('ALTER TABLE t ADD COLUMN first INT AFTER b', '8.0.28')).toEqual(['table-rebuild']);
+  });
+});
+
+describe('no-algorithm-lock with DEFAULT', () => {
+  it('treats ALGORITHM=DEFAULT and LOCK=DEFAULT as not naming one', () => {
+    expect(rules('ALTER TABLE t ADD INDEX i (c), ALGORITHM=DEFAULT')).toEqual(['no-algorithm-lock']);
+    expect(rules('CREATE INDEX i ON t (c) LOCK=DEFAULT')).toEqual(['no-algorithm-lock']);
+  });
+});
+
+describe('foreign_key_checks scope', () => {
+  const add = 'ALTER TABLE o ADD FOREIGN KEY (u) REFERENCES users (id)';
+  const fires = (set: string) => rules(`${set};\n${add};`).includes('blocking-add-foreign-key');
+
+  it('only a session assignment turns the checks off for the migration', () => {
+    expect(fires('SET foreign_key_checks = 0')).toBe(false);
+    expect(fires('SET SESSION foreign_key_checks = OFF')).toBe(false);
+    expect(fires('SET @@session.foreign_key_checks = 0')).toBe(false);
+    expect(fires('SET @@foreign_key_checks = 0')).toBe(false);
+    expect(fires('SET GLOBAL foreign_key_checks = 0')).toBe(true);
+    expect(fires('SET @@global.foreign_key_checks = 0')).toBe(true);
+    expect(fires('SET PERSIST foreign_key_checks = 0')).toBe(true);
+  });
+
+  it('applies a scope keyword to the later assignments that name none', () => {
+    expect(fires('SET GLOBAL max_connections = 500, foreign_key_checks = 0')).toBe(true);
+    expect(fires('SET GLOBAL max_connections = 500, SESSION foreign_key_checks = 0')).toBe(false);
+    expect(fires('SET unique_checks = 0, foreign_key_checks = 0')).toBe(false);
+  });
+});
+
+describe('adversarial: rule text that MySQL does not run', () => {
+  const fixtures: Array<[string, string]> = [
+    ['blocking-drop-primary-key', 'ALTER TABLE t DROP PRIMARY KEY'],
+    ['blocking-add-foreign-key', 'ALTER TABLE o ADD FOREIGN KEY (u) REFERENCES users (id)'],
+    ['blocking-convert-charset', 'ALTER TABLE t CONVERT TO CHARACTER SET utf8mb4'],
+    ['blocking-fulltext-index', 'ALTER TABLE t ADD FULLTEXT INDEX f (b)'],
+    ['blocking-auto-increment-column', 'ALTER TABLE t ADD COLUMN id2 INT AUTO_INCREMENT UNIQUE'],
+    ['column-definition-change', 'ALTER TABLE t MODIFY c BIGINT'],
+    ['explicit-blocking-ddl', 'ALTER TABLE t ADD INDEX i (c), ALGORITHM=COPY'],
+    ['mysql-unsupported-if-exists', 'ALTER TABLE t DROP COLUMN IF EXISTS c'],
+  ];
+
+  it.each(fixtures)('%s fires on the statement itself', (rule, sql) => {
+    expect(rules(sql)).toContain(rule);
+  });
+
+  it.each(fixtures)('%s is silent inside a line comment', (rule, sql) => {
+    expect(rules(`-- ${sql}\nSELECT 1`)).not.toContain(rule);
+  });
+
+  it.each(fixtures)('%s is silent inside a block comment', (rule, sql) => {
+    expect(rules(`/* ${sql} */ SELECT 1`)).not.toContain(rule);
+  });
+
+  it.each(fixtures)('%s is silent inside a string', (rule, sql) => {
+    expect(rules(`INSERT INTO notes (body) VALUES ('${sql}')`)).not.toContain(rule);
+  });
+
+  it('non-atomic-ddl is silent when the second statement is only in a comment', () => {
+    expect(rules('CREATE TABLE a (id INT);\n-- CREATE TABLE b (id INT);')).not.toContain('non-atomic-ddl');
+  });
+});
+
+describe('lintMigration: missing sections and BOM', () => {
+  it('reports a file with no UP marker as an error and no DOWN marker as a warning', () => {
+    const f = lintMigration('ALTER TABLE t DROP PRIMARY KEY;');
+    expect(f.map((x) => [x.rule, x.severity, x.line])).toEqual([
+      ['missing-up-section', 'error', 1],
+      ['missing-down-section', 'warning', 1],
+    ]);
+  });
+
+  it('reports only the missing DOWN when UP is present', () => {
+    const f = lintMigration('-- UP\nCREATE TABLE a (id INT);');
+    expect(f.map((x) => x.rule)).toEqual(['missing-down-section']);
+  });
+
+  it('honours --ignore for the section rules', () => {
+    expect(lintMigration('SELECT 1;', { ignore: ['missing-up-section', 'missing-down-section'] })).toEqual([]);
+  });
+
+  it('lints a file that starts with a BOM', () => {
+    const f = lintMigration('﻿-- UP\nALTER TABLE t DROP PRIMARY KEY;\n-- DOWN\nSELECT 1;', { mysqlVersion: '8.0.35' });
+    expect(f.map((x) => [x.rule, x.line])).toEqual([
+      ['blocking-drop-primary-key', 2],
+      ['no-algorithm-lock', 2],
     ]);
   });
 });

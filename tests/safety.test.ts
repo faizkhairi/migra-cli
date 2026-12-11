@@ -159,3 +159,77 @@ TRUNCATE e;`;
     ]);
   });
 });
+
+describe('checkSafety: text the server may still run', () => {
+  const labels = (sql: string, dialect?: 'mysql' | 'postgres' | 'sqlite' | 'generic') =>
+    checkSafety(sql, { dialect }).map((w) => w.label);
+
+  it('checks the SQL inside a PREPARE or SET @var string (MySQL dynamic SQL)', () => {
+    expect(labels("PREPARE st FROM 'DROP TABLE users'; EXECUTE st;", 'mysql')).toEqual(['DROP TABLE']);
+    expect(
+      labels("SET @s = 'ALTER TABLE t DROP COLUMN c'; PREPARE st FROM @s; EXECUTE st;", 'mysql')
+    ).toEqual(['DROP COLUMN']);
+    expect(labels('SET @s = "TRUNCATE logs";', 'mysql')).toEqual(['TRUNCATE']);
+  });
+
+  it('checks a single-quoted PostgreSQL function body or DO body', () => {
+    expect(
+      labels("CREATE FUNCTION f() RETURNS void AS 'BEGIN DROP TABLE x; END' LANGUAGE plpgsql;", 'postgres')
+    ).toEqual(['DROP TABLE']);
+    expect(labels("DO 'BEGIN DELETE FROM t; END';", 'postgres')).toEqual(['DELETE FROM']);
+  });
+
+  it('still ignores the same text in an ordinary data string', () => {
+    expect(labels("INSERT INTO audit (note) VALUES ('DROP TABLE users');", 'mysql')).toEqual([]);
+    expect(labels("UPDATE t SET note = 'drop column x';", 'mysql')).toEqual([]);
+    expect(labels("SET NAMES 'utf8mb4';", 'mysql')).toEqual([]);
+  });
+
+  it('finds an ALTER TABLE ... DROP that does not start the statement', () => {
+    expect(labels('DO $$ BEGIN ALTER TABLE t DROP c; END $$;', 'postgres')).toEqual(['DROP COLUMN']);
+    expect(
+      labels('CREATE FUNCTION f() RETURNS void AS $$ ALTER TABLE t DROP CONSTRAINT k $$ LANGUAGE sql;', 'postgres')
+    ).toEqual(['ALTER TABLE DROP']);
+  });
+
+  it('fails closed when the input ends inside an unclosed quote', () => {
+    // A backslash escape the server may not honour (NO_BACKSLASH_ESCAPES)
+    // leaves the lexer inside the string; the DROP after it must still count.
+    expect(labels("INSERT INTO t VALUES ('C:\\'); DROP TABLE users;", 'mysql')).toEqual(['DROP TABLE']);
+    expect(labels("INSERT INTO t VALUES ('C:\\'); DROP TABLE users;", 'generic')).toEqual(['DROP TABLE']);
+    // The reverse: PostgreSQL does not honour \' so the lexer closes the
+    // string early and the next quote opens one that never closes.
+    expect(labels("INSERT INTO t VALUES ('it\\'s'); DROP TABLE users;", 'postgres')).toEqual(['DROP TABLE']);
+    expect(labels('SELECT 1; /* DROP TABLE users', 'sqlite')).toEqual(['DROP TABLE']);
+  });
+
+  it('does not use the raw-text fallback when every quote closes', () => {
+    expect(labels("INSERT INTO t VALUES ('DROP TABLE users'); SELECT 1;", 'mysql')).toEqual([]);
+  });
+
+  it('checks a MariaDB executable comment as code', () => {
+    expect(labels('/*M!100100 DROP TABLE x */;', 'mysql')).toEqual(['DROP TABLE']);
+  });
+});
+
+describe('checkSafety: more destructive forms', () => {
+  it('flags DROP DATABASE and DROP SCHEMA', () => {
+    expect(checkSafety('DROP DATABASE d;').map((w) => w.label)).toEqual(['DROP DATABASE']);
+    expect(checkSafety('DROP SCHEMA s CASCADE;').map((w) => w.label)).toEqual(['DROP DATABASE']);
+  });
+
+  it('flags a DELETE after a WITH clause', () => {
+    expect(checkSafety('WITH c AS (SELECT 1) DELETE t FROM t JOIN c ON t.id = c.id;').map((w) => w.label)).toEqual([
+      'DELETE FROM',
+    ]);
+  });
+
+  it('does not flag ON DELETE CASCADE or a WITH ... SELECT', () => {
+    expect(checkSafety('ALTER TABLE o ADD FOREIGN KEY (u) REFERENCES users (id) ON DELETE CASCADE;')).toEqual([]);
+    expect(checkSafety('WITH c AS (SELECT 1) SELECT * FROM c;')).toEqual([]);
+  });
+
+  it('does not flag GRANT TRUNCATE under ALTER DEFAULT PRIVILEGES', () => {
+    expect(checkSafety('ALTER DEFAULT PRIVILEGES IN SCHEMA s GRANT TRUNCATE ON TABLES TO app;')).toEqual([]);
+  });
+});

@@ -11,7 +11,8 @@
  *   (a doubled quote character escapes itself)
  * - mysql: `#` line comments, `--` only when followed by whitespace, backslash
  *   escapes in '...' and "...", and executable comments (the body of a
- *   `/*! ... *\/` comment is kept as code, because MySQL runs it)
+ *   `/*! ... *\/` comment, and of a MariaDB `/*M! ... *\/` one, is kept as
+ *   code, because the server runs it)
  * - postgres: nested block comments, E'...' backslash escapes, dollar quoting
  *   ($$...$$ and $tag$...$tag$). A dollar-quoted body is NOT masked: it is
  *   kept as code (a DO block runs it); only its semicolons do not split.
@@ -33,6 +34,12 @@ export interface SqlStatement {
   code: string;
   /** 1-based line, within the input, where the statement starts. */
   line: number;
+  /**
+   * True on the last statement when the input ends inside a quoted string or
+   * a block comment. Its `code` then hides everything after the opening
+   * quote, so a caller that must not miss a keyword should also check `text`.
+   */
+  open?: boolean;
 }
 
 interface DialectRules {
@@ -90,17 +97,22 @@ const RULES: Record<SqlDialect, DialectRules> = {
 export function dialectForClient(client: unknown): SqlDialect {
   const name = typeof client === 'string' ? client.toLowerCase() : '';
   if (name === 'mysql' || name === 'mysql2') return 'mysql';
-  if (name === 'pg' || name === 'postgres' || name === 'postgresql') return 'postgres';
+  if (['pg', 'pg-native', 'postgres', 'postgresql', 'cockroachdb', 'redshift'].includes(name)) {
+    return 'postgres';
+  }
   if (name === 'better-sqlite3' || name === 'sqlite3' || name === 'sqlite') return 'sqlite';
   return 'generic';
 }
 
 const IDENT_CHAR = /[A-Za-z0-9_$]/;
+const DOLLAR_TAG = /\$([A-Za-z_][A-Za-z0-9_]*)?\$/y;
 
 interface Scan {
   masked: string;
   /** Offsets of semicolons that end a statement. */
   ends: number[];
+  /** The input ended inside a quoted string or a block comment. */
+  open: boolean;
 }
 
 function scan(sql: string, dialect: SqlDialect): Scan {
@@ -112,6 +124,7 @@ function scan(sql: string, dialect: SqlDialect): Scan {
   // Depth of open executable comments (`/*!`): their body is code, and the
   // `*/` that closes one is blanked.
   let execDepth = 0;
+  let open = false;
 
   const blank = (ch: string) => (ch === '\n' || ch === '\r' ? ch : ' ');
   const fill = (ch: string) => (ch === '\n' || ch === '\r' ? ch : '_');
@@ -143,11 +156,13 @@ function scan(sql: string, dialect: SqlDialect): Scan {
 
     // Block comments.
     if (ch === '/' && next === '*') {
-      if (r.executableComments && sql[i + 2] === '!') {
-        // `/*!` plus an optional 5 or 6 digit version: blank the marker,
-        // keep the body as code.
-        let j = i + 3;
-        while (j < n && j < i + 9 && /[0-9]/.test(sql[j])) j++;
+      const mariadb = sql[i + 2] === 'M' && sql[i + 3] === '!';
+      if (r.executableComments && (sql[i + 2] === '!' || mariadb)) {
+        // `/*!` or `/*M!` plus an optional 5 or 6 digit version: blank the
+        // marker, keep the body as code.
+        const markerEnd = i + (mariadb ? 4 : 3);
+        let j = markerEnd;
+        while (j < n && j < markerEnd + 6 && /[0-9]/.test(sql[j])) j++;
         for (let k = i; k < j; k++) out.push(' ');
         execDepth++;
         i = j;
@@ -170,12 +185,14 @@ function scan(sql: string, dialect: SqlDialect): Scan {
           i++;
         }
       }
+      if (depth > 0) open = true;
       continue;
     }
 
     // Dollar quoting (PostgreSQL).
     if (r.dollarQuotes && ch === '$' && (i === 0 || !IDENT_CHAR.test(sql[i - 1]))) {
-      const m = /^\$([A-Za-z_][A-Za-z0-9_]*)?\$/.exec(sql.slice(i));
+      DOLLAR_TAG.lastIndex = i;
+      const m = DOLLAR_TAG.exec(sql);
       if (m) {
         const tag = m[0];
         const close = sql.indexOf(tag, i + tag.length);
@@ -203,6 +220,7 @@ function scan(sql: string, dialect: SqlDialect): Scan {
       }
       out.push(quote);
       i++;
+      let closed = false;
       while (i < n) {
         const c = sql[i];
         if (escapes && c === '\\' && i + 1 < n) {
@@ -218,11 +236,13 @@ function scan(sql: string, dialect: SqlDialect): Scan {
           }
           out.push(quote);
           i++;
+          closed = true;
           break;
         }
         out.push(fill(c));
         i++;
       }
+      if (!closed) open = true;
       continue;
     }
 
@@ -231,7 +251,7 @@ function scan(sql: string, dialect: SqlDialect): Scan {
     i++;
   }
 
-  return { masked: out.join(''), ends };
+  return { masked: out.join(''), ends, open };
 }
 
 /** Blank comments and quoted content, keeping length and line breaks. */
@@ -244,7 +264,7 @@ export function splitStatements(
   sql: string,
   dialect: SqlDialect = 'generic'
 ): SqlStatement[] {
-  const { masked, ends } = scan(sql, dialect);
+  const { masked, ends, open } = scan(sql, dialect);
   const statements: SqlStatement[] = [];
   const bounds = [...ends, masked.length];
   let start = 0;
@@ -253,13 +273,19 @@ export function splitStatements(
   let counted = 0;
 
   for (const end of bounds) {
+    // The input ended inside a quote or block comment: that last segment is
+    // trimmed on the raw text, so it is kept even when its code is all blank.
+    const last = open && end === masked.length;
+    const ref = last ? sql : masked;
     let s = start;
     let e = end;
-    while (s < e && /\s/.test(masked[s])) s++;
-    while (e > s && /\s/.test(masked[e - 1])) e--;
+    while (s < e && /\s/.test(ref[s])) s++;
+    while (e > s && /\s/.test(ref[e - 1])) e--;
     if (e > s) {
       for (; counted < s; counted++) if (masked[counted] === '\n') line++;
-      statements.push({ text: sql.slice(s, e), code: masked.slice(s, e), line });
+      const stmt: SqlStatement = { text: sql.slice(s, e), code: masked.slice(s, e), line };
+      if (last) stmt.open = true;
+      statements.push(stmt);
     }
     start = end + 1;
   }

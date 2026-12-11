@@ -155,3 +155,40 @@ describe('splitTopLevel and alterTableClauses', () => {
     expect(alterTableClauses('CREATE TABLE t (id INT)')).toBeNull();
   });
 });
+
+describe('splitStatements: open input and MariaDB comments', () => {
+  it('marks only the last statement open when the input ends inside a quote', () => {
+    const s = splitStatements("SELECT 1; INSERT INTO t VALUES ('x", 'mysql');
+    expect(s.map((x) => x.open === true)).toEqual([false, true]);
+  });
+
+  it('keeps an unclosed block comment as an open statement', () => {
+    const s = splitStatements('SELECT 1;\n/* never closed', 'sqlite');
+    expect(s).toHaveLength(2);
+    expect(s[1]).toMatchObject({ text: '/* never closed', open: true, line: 2 });
+  });
+
+  it('marks nothing open when every quote and comment closes', () => {
+    const s = splitStatements("SELECT 'a'; /* c */ SELECT 2;", 'mysql');
+    expect(s.some((x) => x.open)).toBe(false);
+  });
+
+  it('keeps the body of a MariaDB /*M! comment as code on mysql only', () => {
+    expect(maskSql('/*M!100100 DROP TABLE x */', 'mysql')).toContain('DROP TABLE x');
+    expect(maskSql('/*M!100100 DROP TABLE x */', 'generic')).not.toContain('DROP');
+  });
+
+  it('still reads a dollar-quoted tag after the first $', () => {
+    const s = splitStatements('SELECT 1; DO $body$ BEGIN DROP TABLE a; END $body$; SELECT 2;', 'postgres');
+    expect(s.map((x) => x.text)).toEqual(['SELECT 1', 'DO $body$ BEGIN DROP TABLE a; END $body$', 'SELECT 2']);
+  });
+});
+
+describe('dialectForClient: PostgreSQL family', () => {
+  it('maps pg-native, cockroachdb and redshift to postgres', () => {
+    expect(dialectForClient('pg-native')).toBe('postgres');
+    expect(dialectForClient('cockroachdb')).toBe('postgres');
+    expect(dialectForClient('redshift')).toBe('postgres');
+    expect(dialectForClient('mssql')).toBe('generic');
+  });
+});
