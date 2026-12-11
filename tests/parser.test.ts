@@ -63,3 +63,47 @@ describe('generateMigrationName', () => {
     expect(name).toMatch(/^\d{14}_\.sql$/);
   });
 });
+
+describe('parseMigration section markers', () => {
+  it('does not end the UP section at a comment that starts with "down"', () => {
+    const content = `-- UP
+CREATE TABLE a (id INT);
+-- Downstream services read this table
+CREATE TABLE b (id INT);
+
+-- DOWN
+DROP TABLE b;
+DROP TABLE a;`;
+    const result = parseMigration(content);
+    expect(result.up).toContain('CREATE TABLE b');
+    expect(result.down).toBe('DROP TABLE b;\nDROP TABLE a;');
+  });
+
+  it('returns the file line where each section starts', () => {
+    const content = `-- UP
+
+CREATE TABLE a (id INT);
+
+-- DOWN
+DROP TABLE a;`;
+    const result = parseMigration(content);
+    expect(result.upLine).toBe(3);
+    expect(result.downLine).toBe(6);
+  });
+});
+
+describe('parseMigration marker edge cases', () => {
+  it('accepts CRLF line endings', () => {
+    const result = parseMigration('-- UP\r\nSELECT 1;\r\n-- DOWN\r\nSELECT 2;\r\n');
+    expect(result.up).toBe('SELECT 1;');
+    expect(result.down).toBe('SELECT 2;');
+    expect(result.upLine).toBe(2);
+    expect(result.downLine).toBe(4);
+  });
+
+  it('reports line 0 for a missing section', () => {
+    const result = parseMigration('-- UP\nSELECT 1;');
+    expect(result.down).toBe('');
+    expect(result.downLine).toBe(0);
+  });
+});

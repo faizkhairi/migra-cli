@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import type { Knex } from 'knex';
 import { parseMigration } from './parser.js';
 import { checkSafety, type SafetyWarning } from './safety.js';
+import { dialectForClient, type SqlDialect } from './sql.js';
 import { ensureMigrationsTable } from './connection.js';
 import type { MigrationRecord } from '../types.js';
 
@@ -63,6 +64,12 @@ async function guardDestructive(
   );
 }
 
+/** The comment and quoting rules for the database this Knex instance talks to. */
+export function dialectOf(db: Knex): SqlDialect {
+  const config = (db.client as { config?: { client?: unknown } }).config;
+  return dialectForClient(config?.client);
+}
+
 /**
  * Get all migration files sorted by timestamp.
  */
@@ -106,13 +113,16 @@ export async function migrateUp(
 
   for (const file of pending) {
     const content = readFileSync(join(migrationsDir, file), 'utf-8');
-    const { up } = parseMigration(content);
+    const { up, upLine } = parseMigration(content);
 
     if (!up) {
       throw new Error(`No UP section found in ${file}`);
     }
 
-    const safetyWarnings = checkSafety(up);
+    const safetyWarnings = checkSafety(up, {
+      dialect: dialectOf(db),
+      lineOffset: upLine - 1,
+    });
     await guardDestructive(file, safetyWarnings, opts);
 
     await db.transaction(async (trx) => {
@@ -148,13 +158,16 @@ export async function migrateDown(
   for (const record of toRollback) {
     const filePath = join(migrationsDir, record.name);
     const content = readFileSync(filePath, 'utf-8');
-    const { down } = parseMigration(content);
+    const { down, downLine } = parseMigration(content);
 
     if (!down) {
       throw new Error(`No DOWN section found in ${record.name}`);
     }
 
-    const safetyWarnings = checkSafety(down);
+    const safetyWarnings = checkSafety(down, {
+      dialect: dialectOf(db),
+      lineOffset: downLine - 1,
+    });
     await guardDestructive(record.name, safetyWarnings, opts);
 
     await db.transaction(async (trx) => {
@@ -167,6 +180,18 @@ export async function migrateDown(
   }
 
   return results;
+}
+
+/**
+ * Pending migration files, read-only: unlike getStatus it never creates the
+ * tracking table. With no tracking table yet, every file is pending.
+ */
+export async function getPendingFiles(db: Knex, migrationsDir: string): Promise<string[]> {
+  const files = getMigrationFiles(migrationsDir);
+  if (!(await db.schema.hasTable('migra_migrations'))) return files;
+  const rows = await db<MigrationRecord>('migra_migrations').select('name');
+  const applied = new Set(rows.map((r) => r.name));
+  return files.filter((f) => !applied.has(f));
 }
 
 /**
