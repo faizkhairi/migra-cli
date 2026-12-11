@@ -59,7 +59,9 @@ All notable changes to this project are documented in this file.
   it does not block writes, and its rollback uses `DROP FOREIGN KEY`. On
   SQLite, which cannot add a foreign key to an existing table, the template
   is refused with the reason. The `blank` template has comments in each
-  section instead of nothing. Every template now passes `migra lint`.
+  section instead of nothing. Every MySQL template passes `migra lint` with
+  no error-level finding, and the SQLite templates are run up and down in
+  the tests.
 - Errors print one clean message and exit 1: no Node or Knex stack trace for
   a refused connection, a failing statement or a driver that cannot load
   (`status` used to crash with an unhandled error), and a refused

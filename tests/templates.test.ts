@@ -42,6 +42,9 @@ describe('templates: every template for every client', () => {
     expect(parsed.ambiguousMarkers).toEqual([]);
   });
 
+  // The lint rules are MySQL rules: for pg and better-sqlite3 this only proves
+  // `migra lint` does not fail on the file. The rules are checked for mysql2
+  // below, and the SQLite templates are executed further down.
   it.each(cases)('%s %s: `migra lint` exits 0', async (client, type) => {
     const text = render(type, client);
     if (text instanceof Error) return;

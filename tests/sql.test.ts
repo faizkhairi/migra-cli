@@ -268,6 +268,61 @@ describe('executableStatements', () => {
     ]);
   });
 
+  it('does not join the next statement to a table with columns named event and begin', () => {
+    const sql = 'CREATE TABLE sched (event VARCHAR(20), begin DATETIME);\nINSERT INTO sched VALUES (1, NOW());';
+    expect(texts(sql, 'mysql')).toEqual([
+      [1, 'CREATE TABLE sched (event VARCHAR(20), begin DATETIME)'],
+      [2, 'INSERT INTO sched VALUES (1, NOW())'],
+    ]);
+  });
+
+  it.each(['NEW.end', 'NEW.begin', 'OLD.case', 'NEW. `end`', '@end'])(
+    'does not count %s in a trigger body as a block word',
+    (ref) => {
+      const trigger = `CREATE TRIGGER t BEFORE UPDATE ON a FOR EACH ROW\nBEGIN\n  SET x = ${ref};\nEND`;
+      expect(texts(`${trigger};\nSELECT 4;`, 'mysql')).toEqual([
+        [1, trigger],
+        [5, 'SELECT 4'],
+      ]);
+    }
+  );
+
+  it('keeps a trigger whose header names a definer, OR REPLACE or TEMP', () => {
+    for (const [header, dialect] of [
+      ['CREATE OR REPLACE DEFINER = CURRENT_USER TRIGGER t BEFORE INSERT ON a FOR EACH ROW', 'mysql'],
+      ['CREATE TEMP TRIGGER IF NOT EXISTS t AFTER INSERT ON a', 'sqlite'],
+    ] as const) {
+      const trigger = `${header}\nBEGIN\n  SELECT 1;\nEND`;
+      expect(texts(`${trigger};\nSELECT 2;`, dialect)).toEqual([
+        [1, trigger],
+        [5, 'SELECT 2'],
+      ]);
+    }
+  });
+
+  it('ignores BEGIN, CASE and END in the comments and strings of a dollar-quoted body', () => {
+    const fn = [
+      'CREATE FUNCTION f() RETURNS void LANGUAGE plpgsql AS $body$',
+      'BEGIN',
+      '  -- begin cleanup',
+      "  RAISE NOTICE 'Begin case';",
+      'END',
+      '$body$',
+    ].join('\n');
+    expect(texts(`${fn};\nCREATE TABLE a (id int);`, 'postgres')).toEqual([
+      [1, fn],
+      [7, 'CREATE TABLE a (id int)'],
+    ]);
+  });
+
+  it('keeps a semicolon inside parentheses in the statement (a PostgreSQL multi-action rule)', () => {
+    const rule = 'CREATE RULE r AS ON INSERT TO a DO ALSO (\n  INSERT INTO b VALUES (1);\n  INSERT INTO c VALUES (2)\n)';
+    expect(texts(`${rule};\nSELECT 5;`, 'postgres')).toEqual([
+      [1, rule],
+      [5, 'SELECT 5'],
+    ]);
+  });
+
   it('ignores BEGIN and END inside the strings and comments of a trigger', () => {
     const trigger = "CREATE TRIGGER t BEFORE DELETE ON a\nBEGIN\n  SELECT 'begin'; -- end\nEND";
     expect(texts(`${trigger};\nSELECT 2;`, 'sqlite')).toEqual([
