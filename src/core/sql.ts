@@ -323,13 +323,14 @@ function segments(
     while (s < e && /\s/.test(ref[s])) s++;
     while (e > s && /\s/.test(ref[e - 1])) e--;
     if (e > s) {
+      // The line is where the code starts, before a marker is added below.
+      for (; counted < s; counted++) if (masked[counted] === '\n') line++;
       // The masked code blanks the `/*!NNNNN` and `*/` of an executable
       // comment: keep them when the comment starts or ends the statement.
       const opener = execOpens.find((o) => o >= start && o < s);
       if (opener !== undefined) s = opener;
       const closer = execCloses.filter((c) => c > e && c <= end).pop();
       if (closer !== undefined) e = closer;
-      for (; counted < s; counted++) if (masked[counted] === '\n') line++;
       const stmt: SqlStatement = { text: sql.slice(s, e), code: masked.slice(s, e), line };
       if (last) stmt.open = true;
       parts.push({ stmt, start: s, end: e });
