@@ -25,7 +25,7 @@ const migra = (...args: string[]) =>
 const STACK_LINE = /^\s+at /m;
 
 // Each case spawns the CLI through tsx, which compiles the TypeScript entry on every start: about
-// 2 to 4 s a spawn on Windows, so the four-spawn case passes Vitest's 5 s default there.
+// 2 to 4 s a spawn on Windows, so the four-spawn case runs past Vitest's 5 s default there.
 const CLI_TIMEOUT = 30_000;
 
 beforeEach(() => {
