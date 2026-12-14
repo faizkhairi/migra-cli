@@ -1,9 +1,9 @@
 name: Release
 
-# Publishes to npm when a vX.Y.Z tag is pushed. No npm token: npm trusted
-# publishing (OIDC) authenticates this workflow, and provenance is added
-# automatically. The package's trusted publisher must name this repo and
-# the file name release.yml.
+# Publishes to npm when a vX.Y.Z tag on main is pushed. No npm token: npm
+# trusted publishing (OIDC) authenticates the publish job, and provenance is
+# added automatically. The package's trusted publisher must name this repo
+# and the file name release.yml.
 
 on:
   push:
@@ -17,7 +17,41 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Tag must match package.json version
+        run: |
+          expected="v$(node -p "require('./package.json').version")"
+          if [ "$GITHUB_REF_NAME" != "$expected" ]; then
+            echo "Tag $GITHUB_REF_NAME does not match package.json ($expected)"
+            exit 1
+          fi
+
+      - name: Tagged commit must be on main
+        run: |
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "Tag $GITHUB_REF_NAME points at a commit that is not on main"
+            exit 1
+          fi
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+
+      - run: npm ci
+      - run: npm run lint --if-present
+      - run: npm test
+      - run: npm run build --if-present
+
   publish:
+    needs: verify
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -38,18 +72,9 @@ jobs:
           npm install -g npm@11.21.3
           test "$(npm --version)" = "11.21.3"
 
-      - name: Tag must match package.json version
-        run: |
-          expected="v$(node -p "require('./package.json').version")"
-          if [ "$GITHUB_REF_NAME" != "$expected" ]; then
-            echo "Tag $GITHUB_REF_NAME does not match package.json ($expected)"
-            exit 1
-          fi
-
-      - run: npm ci
-      - run: npm run lint --if-present
-      - run: npm test
-      - run: npm run build --if-present
+      # Dependency install scripts do not run in the job that can mint an
+      # OIDC token. The package's own prepublishOnly builds it during publish.
+      - run: npm ci --ignore-scripts
 
       - name: Publish
         run: npm publish --access public
