@@ -24,6 +24,10 @@ const migra = (...args: string[]) =>
 
 const STACK_LINE = /^\s+at /m;
 
+// Each case spawns the CLI through tsx, which compiles the TypeScript entry on every start: about
+// 2 to 4 s a spawn on Windows, so the four-spawn case passes Vitest's 5 s default there.
+const CLI_TIMEOUT = 30_000;
+
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'migra-cli-'));
   mkdirSync(join(dir, 'migrations'));
@@ -33,7 +37,7 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-describe('migra: errors print one clean message', () => {
+describe('migra: errors print one clean message', { timeout: CLI_TIMEOUT }, () => {
   it.each([
     ['pg', 'postgres://user:pass@127.0.0.1:1/none'],
     ['mysql2', { host: '127.0.0.1', port: 1, user: 'user', password: 'pass', database: 'none' }],
@@ -77,7 +81,7 @@ describe('migra: errors print one clean message', () => {
   });
 });
 
-describe('migra up and down: several statements per section on SQLite', () => {
+describe('migra up and down: several statements per section on SQLite', { timeout: CLI_TIMEOUT }, () => {
   it('applies, reports and rolls back', () => {
     config({ client: 'better-sqlite3', connection: { filename: './t.db' } });
     writeFileSync(
@@ -93,7 +97,7 @@ describe('migra up and down: several statements per section on SQLite', () => {
   });
 });
 
-describe('migra generate', () => {
+describe('migra generate', { timeout: CLI_TIMEOUT }, () => {
   it('refuses the foreign key template on SQLite and writes no file', () => {
     config({ client: 'better-sqlite3', connection: { filename: './t.db' } });
     const r = migra('generate', 'link orders', '--template', 'add-foreign-key');
