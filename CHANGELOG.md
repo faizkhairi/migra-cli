@@ -2,6 +2,12 @@
 
 All notable changes to this project are documented in this file.
 
+## 2.1.1
+
+### Changed
+
+- Publish from CI with npm provenance; add repository metadata.
+
 ## 2.1.0
 
 ### Added
