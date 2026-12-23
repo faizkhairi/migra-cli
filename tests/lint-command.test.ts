@@ -1,11 +1,12 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import { lint } from '../src/commands/lint.js';
+import { RULES } from '../src/core/lint.js';
 import type { MigraConfig } from '../src/types.js';
 
 let dir: string;
@@ -62,8 +63,10 @@ describe('lint command: exit codes', () => {
     expect(await lint([file('003_c.sql', ERROR_FILE)], null, { ignore: 'blocking-drop-primary-key' })).toBe(0);
   });
 
-  it('returns 1 for a file with no UP marker', async () => {
-    expect(await lint([file('001_a.sql', 'ALTER TABLE t DROP PRIMARY KEY;')], null, {})).toBe(1);
+  it('returns 1 for a file in migrationsDir with no UP marker', async () => {
+    const f = file('001_a.sql', 'CREATE TABLE t (id INT);');
+    expect(await lint([f], mysql(), { format: 'json' })).toBe(1);
+    expect(json().findings.map((x: { rule: string }) => x.rule)).toEqual(['missing-up-section', 'missing-down-section']);
   });
 
   it('returns 2 for a bad --format, --mysql-version or --ignore', async () => {
@@ -75,10 +78,11 @@ describe('lint command: exit codes', () => {
     expect(err.join('\n')).toContain('Unknown rule(s) in --ignore: toString');
   });
 
-  it('returns 2 for a missing file and for a directory', async () => {
+  it('returns 2 for a missing file and for a directory with no .sql file', async () => {
     expect(await lint([join(dir, 'nope.sql')], null, {})).toBe(2);
+    expect(err.join('\n')).toContain('File not found or not readable');
     expect(await lint([join(dir, 'migrations')], null, {})).toBe(2);
-    expect(err.join('\n')).toContain('Not a file');
+    expect(err.join('\n')).toContain('No .sql files in directory');
   });
 
   it('returns 2 when files and --all are both given', async () => {
@@ -159,7 +163,7 @@ describe('lint command: JSON output', () => {
   });
 });
 
-describe('migra lint: command-line usage errors', () => {
+describe('migra lint: command-line usage errors', { timeout: 30_000 }, () => {
   // Runs the real CLI entry so commander's own parsing is covered.
   const tsx = pathToFileURL(createRequire(import.meta.url).resolve('tsx/esm')).href;
   const entry = join(process.cwd(), 'src', 'index.ts');
@@ -185,5 +189,248 @@ describe('migra lint: command-line usage errors', () => {
 
   it('exits 0 for --help', () => {
     expect(run('--help').status).toBe(0);
+  });
+});
+
+// A Prisma migrations folder: one directory per migration, each with a
+// migration.sql and no UP/DOWN markers, next to a migration_lock.toml.
+const prisma = (name: string, sql: string): string => {
+  const folder = join(dir, 'prisma', 'migrations', name);
+  mkdirSync(folder, { recursive: true });
+  const path = join(folder, 'migration.sql');
+  writeFileSync(path, sql);
+  return path;
+};
+
+const PRISMA_INIT = `-- CreateTable
+CREATE TABLE \`User\` (
+    \`id\` INTEGER NOT NULL AUTO_INCREMENT,
+    \`email\` VARCHAR(191) NOT NULL,
+    UNIQUE INDEX \`User_email_key\`(\`email\`),
+    PRIMARY KEY (\`id\`)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+
+-- CreateTable
+CREATE TABLE \`Post\` (
+    \`id\` INTEGER NOT NULL AUTO_INCREMENT,
+    \`authorId\` INTEGER NOT NULL,
+    PRIMARY KEY (\`id\`)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+
+-- AddForeignKey
+ALTER TABLE \`Post\` ADD CONSTRAINT \`Post_authorId_fkey\` FOREIGN KEY (\`authorId\`) REFERENCES \`User\`(\`id\`) ON DELETE RESTRICT ON UPDATE CASCADE;
+`;
+
+const PRISMA_CHANGE = `-- AlterTable
+ALTER TABLE \`User\` DROP COLUMN \`legacy\`,
+    MODIFY \`email\` VARCHAR(320) NOT NULL;
+
+-- AlterTable
+UPDATE \`User\` SET \`email\` = LOWER(\`email\`);
+`;
+
+describe('lint command: directories and plain .sql files', () => {
+  it('walks a Prisma migrations folder, reads migration.sql as plain SQL and skips other files', async () => {
+    prisma('20260101000000_init', PRISMA_INIT);
+    const change = prisma('20260201000000_change', PRISMA_CHANGE);
+    writeFileSync(join(dir, 'prisma', 'migrations', 'migration_lock.toml'), 'provider = "mysql"');
+    expect(await lint([join(dir, 'prisma', 'migrations')], null, { format: 'json', mysqlVersion: '8.0.35' })).toBe(1);
+    const r = json();
+    expect(r.files.map((f: string) => f.replace(/\\/g, '/').split('/').slice(-2).join('/'))).toEqual([
+      '20260101000000_init/migration.sql',
+      '20260201000000_change/migration.sql',
+    ]);
+    expect(r.findings.map((f: { file: string; rule: string; line: number; severity: string; section: string }) => [
+      f.file === change ? 'change' : 'init',
+      f.rule,
+      f.line,
+      f.severity,
+      f.section,
+    ])).toEqual([
+      ['change', 'destructive', 2, 'warning', 'file'],
+      ['change', 'column-definition-change', 2, 'warning', 'file'],
+      ['change', 'no-algorithm-lock', 2, 'info', 'file'],
+      ['change', 'unbounded-dml', 6, 'error', 'file'],
+    ]);
+    expect(r.summary).toEqual({ errors: 1, warnings: 2, info: 1 });
+  });
+
+  it('reads a marker-less file outside migrationsDir as plain SQL', async () => {
+    const path = join(dir, 'seed.sql');
+    writeFileSync(path, 'DELETE FROM sessions;');
+    expect(await lint([path], mysql(), { format: 'json' })).toBe(1);
+    expect(json().findings.map((f: { rule: string }) => f.rule)).toEqual(['unbounded-dml']);
+  });
+
+  it('reads a file with a real UP marker line as a migration wherever it is', async () => {
+    const path = join(dir, 'loose.sql');
+    writeFileSync(path, '-- UP\nCREATE TABLE a (id INT);');
+    expect(await lint([path], null, { format: 'json' })).toBe(0);
+    expect(json().findings.map((f: { rule: string }) => f.rule)).toEqual(['missing-down-section']);
+  });
+
+  it('reads a Prisma migration.sql as plain SQL even when a line looks like a migra marker', async () => {
+    // Read as a migra file, the DROP above the marker would never be linted.
+    const path = prisma('20260301000000_odd', 'DROP TABLE users;\n-- up\nSELECT 1;');
+    expect(await lint([path], null, { format: 'json' })).toBe(0);
+    expect(json().findings.map((f: { rule: string; line: number }) => [f.rule, f.line])).toEqual([['destructive', 1]]);
+  });
+
+  it('follows a symlinked or junction directory once, even when it loops back', async () => {
+    const real = join(dir, 'real');
+    mkdirSync(real);
+    writeFileSync(join(real, 'a.sql'), 'DELETE FROM sessions;');
+    const walk = join(dir, 'walk');
+    mkdirSync(walk);
+    symlinkSync(real, join(walk, 'linked'), 'junction');
+    symlinkSync(walk, join(walk, 'loop'), 'junction');
+    expect(await lint([walk], null, { format: 'json' })).toBe(1);
+    const r = json();
+    expect(r.files.map((f: string) => f.replace(/\\/g, '/').split('/').slice(-2).join('/'))).toEqual(['linked/a.sql']);
+    expect(r.findings.map((f: { rule: string }) => f.rule)).toEqual(['unbounded-dml']);
+  });
+
+  it('treats a file reached through a link to migrationsDir as a migration', async () => {
+    file('001_noup.sql', 'SELECT 1;');
+    const walk = join(dir, 'walk');
+    mkdirSync(walk);
+    symlinkSync(join(dir, 'migrations'), join(walk, 'alias'), 'junction');
+    expect(await lint([walk], mysql(), { format: 'json' })).toBe(1);
+    expect(json().findings.map((f: { rule: string }) => f.rule)).toEqual(['missing-up-section', 'missing-down-section']);
+  });
+
+  it.runIf(process.platform === 'win32')('matches migrationsDir without regard to case on Windows', async () => {
+    const path = file('001_noup.sql', 'SELECT 1;');
+    const config = { ...mysql(), migrationsDir: join(dir, 'MIGRATIONS') };
+    expect(await lint([path], config, { format: 'json' })).toBe(1);
+    expect(json().findings.map((f: { rule: string }) => f.rule)).toEqual(['missing-up-section', 'missing-down-section']);
+  });
+
+  it('names a clean file by its path, so two migration.sql files can be told apart', async () => {
+    const a = prisma('20260101000000_a', 'CREATE TABLE a (id INT);');
+    const b = prisma('20260102000000_b', 'CREATE TABLE b (id INT);');
+    expect(await lint([join(dir, 'prisma', 'migrations')], null, {})).toBe(0);
+    expect(out.filter((l) => l.includes('✓'))).toEqual([`  ✓ ${a}`, `  ✓ ${b}`]);
+  });
+
+  it('--strict makes destructive an error and the exit code 1', async () => {
+    const path = join(dir, 'drop.sql');
+    writeFileSync(path, 'DROP TABLE old_audit;');
+    expect(await lint([path], null, {})).toBe(0);
+    expect(await lint([path], null, { strict: true })).toBe(1);
+  });
+
+  it('prints the fix hint in text output, without a section label for plain files', async () => {
+    const path = join(dir, 'seed.sql');
+    writeFileSync(path, 'DELETE FROM sessions;');
+    expect(await lint([path], null, {})).toBe(1);
+    const text = out.join('\n');
+    expect(text).toMatch(/ {4}1 {2}error {4}unbounded-dml\n/);
+    expect(text).toContain('fix: Add a WHERE clause.');
+  });
+});
+
+describe('lint command: SARIF output', () => {
+  it('writes a SARIF 2.1.0 log with rules, ruleIndex, a forward-slash uri and a 1-based startLine', async () => {
+    mkdirSync(join(dir, '.git'));
+    const change = prisma('20260201000000_change', PRISMA_CHANGE);
+    const cwd = process.cwd();
+    process.chdir(join(dir, 'prisma'));
+    try {
+      expect(await lint([change], null, { format: 'sarif', mysqlVersion: '8.0.35' })).toBe(1);
+    } finally {
+      process.chdir(cwd);
+    }
+    const log = json();
+    expect(log.version).toBe('2.1.0');
+    expect(log.$schema).toBe('https://json.schemastore.org/sarif-2.1.0.json');
+    const driver = log.runs[0].tool.driver;
+    expect(driver.name).toBe('migra-lint');
+    expect(driver.version).toBe(createRequire(import.meta.url)('../package.json').version);
+    const ids = driver.rules.map((r: { id: string }) => r.id);
+    expect(ids).toEqual(Object.keys(RULES));
+    const unbounded = driver.rules[ids.indexOf('unbounded-dml')];
+    expect(unbounded).toMatchObject({
+      defaultConfiguration: { level: 'error' },
+      helpUri: 'https://github.com/faizkhairi/migra-cli#unbounded-dml',
+    });
+    expect(driver.rules[ids.indexOf('no-algorithm-lock')].defaultConfiguration.level).toBe('note');
+    const results = log.runs[0].results.map((r: any) => [
+      r.ruleId,
+      r.ruleIndex === ids.indexOf(r.ruleId),
+      r.level,
+      r.locations[0].physicalLocation.artifactLocation.uri,
+      r.locations[0].physicalLocation.artifactLocation.uriBaseId,
+      r.locations[0].physicalLocation.region.startLine,
+    ]);
+    const uri = 'prisma/migrations/20260201000000_change/migration.sql';
+    expect(results).toEqual([
+      ['destructive', true, 'warning', uri, '%SRCROOT%', 2],
+      ['column-definition-change', true, 'warning', uri, '%SRCROOT%', 2],
+      ['no-algorithm-lock', true, 'note', uri, '%SRCROOT%', 2],
+      ['unbounded-dml', true, 'error', uri, '%SRCROOT%', 6],
+    ]);
+  });
+
+  it('reports a failure on stderr only, so stdout never holds a broken log', async () => {
+    expect(await lint([join(dir, 'nope.sql')], null, { format: 'sarif' })).toBe(2);
+    expect(out).toEqual([]);
+    expect(err.join('\n')).toContain('nope.sql');
+  });
+
+  it('percent-encodes path segments', async () => {
+    mkdirSync(join(dir, '.git'));
+    const folder = join(dir, 'db scripts');
+    mkdirSync(folder);
+    writeFileSync(join(folder, 'a#1.sql'), 'DELETE FROM t;');
+    const cwd = process.cwd();
+    process.chdir(dir);
+    try {
+      expect(await lint([folder], null, { format: 'sarif' })).toBe(1);
+    } finally {
+      process.chdir(cwd);
+    }
+    expect(json().runs[0].results[0].locations[0].physicalLocation.artifactLocation.uri).toBe('db%20scripts/a%231.sql');
+  });
+});
+
+describe('migra lint: end to end through the CLI entry', { timeout: 30_000 }, () => {
+  const tsx = pathToFileURL(createRequire(import.meta.url).resolve('tsx/esm')).href;
+  const entry = join(process.cwd(), 'src', 'index.ts');
+  const run = (...args: string[]) =>
+    spawnSync(process.execPath, ['--import', tsx, entry, 'lint', ...args], {
+      cwd: dir,
+      encoding: 'utf-8',
+      env: { ...process.env, NO_COLOR: '1', FORCE_COLOR: '0' },
+    });
+
+  it('lints a directory as SARIF and exits 1 on an error-level finding', () => {
+    mkdirSync(join(dir, '.git'));
+    prisma('20260201000000_change', PRISMA_CHANGE);
+    const r = run('prisma/migrations', '--format', 'sarif', '--mysql-version', '8.0.35');
+    expect(r.status).toBe(1);
+    const log = JSON.parse(r.stdout);
+    expect(log.runs[0].results.map((x: any) => [x.ruleId, x.locations[0].physicalLocation.region.startLine])).toEqual([
+      ['destructive', 2],
+      ['column-definition-change', 2],
+      ['no-algorithm-lock', 2],
+      ['unbounded-dml', 6],
+    ]);
+  });
+
+  it('exits 0 for warnings only, 1 with --strict, and 2 for a bad --format', () => {
+    writeFileSync(join(dir, 'drop.sql'), 'DROP TABLE old_audit;');
+    expect(run('drop.sql').status).toBe(0);
+    const strict = run('drop.sql', '--strict');
+    expect(strict.status).toBe(1);
+    expect(strict.stdout).toContain('error    destructive');
+    expect(run('drop.sql', '--format', 'xml').status).toBe(2);
+  });
+
+  it('honours a suppression comment', () => {
+    writeFileSync(join(dir, 'backfill.sql'), '-- migra-lint-disable-next-line unbounded-dml\nUPDATE users SET active = 1;\n');
+    const r = run('backfill.sql');
+    expect(r.status).toBe(0);
+    expect(r.stdout).toContain('0 error(s), 0 warning(s), 0 info');
   });
 });

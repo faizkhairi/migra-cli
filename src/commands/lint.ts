@@ -1,15 +1,18 @@
 import chalk from 'chalk';
-import { readFileSync, statSync } from 'node:fs';
-import { basename, join } from 'node:path';
+import { readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
+import { basename, dirname, join, resolve } from 'node:path';
 import { getConnection, closeConnection } from '../core/connection.js';
 import { getMigrationFiles, getPendingFiles } from '../core/migrator.js';
 import {
   DEFAULT_MYSQL_VERSION,
   RULES,
   lintMigration,
+  lintPlainSql,
   parseMysqlVersion,
   type LintFinding,
 } from '../core/lint.js';
+import { parseMigration } from '../core/parser.js';
+import { findRepoRoot, toSarif } from '../core/sarif.js';
 import { dialectForClient } from '../core/sql.js';
 import { errorMessage } from '../core/errors.js';
 import type { MigraConfig } from '../types.js';
@@ -19,11 +22,79 @@ export interface LintCommandOptions {
   format?: string;
   all?: boolean;
   ignore?: string;
+  strict?: boolean;
 }
 
 interface FileFindings {
   file: string;
   findings: LintFinding[];
+}
+
+const FORMATS = ['text', 'json', 'sarif'];
+
+/**
+ * Every .sql file under `dir`, sorted, skipping node_modules and dot
+ * directories. Symbolic links (and Windows junctions) are followed; each
+ * real directory is walked once, so a link back to a parent cannot loop.
+ */
+function sqlFilesIn(dir: string, seen = new Set<string>()): string[] {
+  const real = realpathSync(dir);
+  if (seen.has(real)) return [];
+  seen.add(real);
+  const found: string[] = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const path = join(dir, entry.name);
+    let isDir = entry.isDirectory();
+    let isFile = entry.isFile();
+    if (entry.isSymbolicLink()) {
+      try {
+        const target = statSync(path);
+        isDir = target.isDirectory();
+        isFile = target.isFile();
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === 'ENOENT') continue; // a dangling link
+        throw err; // unreadable: the command reports it and exits 2
+      }
+    }
+    if (isDir) {
+      if (entry.name !== 'node_modules' && !entry.name.startsWith('.')) found.push(...sqlFilesIn(path, seen));
+    } else if (isFile && entry.name.toLowerCase().endsWith('.sql')) {
+      found.push(path);
+    }
+  }
+  return found.sort();
+}
+
+/**
+ * Same directory, after following links (a file reached through a link to
+ * `migrationsDir` is still in it), ignoring case on Windows, whose file
+ * system does.
+ */
+function sameDir(a: string, b: string): boolean {
+  const real = (p: string) => {
+    try {
+      return realpathSync(p);
+    } catch {
+      return resolve(p); // not there: compare the plain paths
+    }
+  };
+  const [x, y] = [real(a), real(b)];
+  return process.platform === 'win32' ? x.toLowerCase() === y.toLowerCase() : x === y;
+}
+
+/**
+ * Whether a file is a migra migration (UP/DOWN sections) or plain SQL. A
+ * Prisma `migration.sql` is always plain SQL (Prisma runs the whole file, so
+ * a marker-like comment in it must not hide the SQL above it). Otherwise a
+ * file with a real `-- UP` or `-- DOWN` marker line is a migration, a file
+ * directly in `migrationsDir` is a migration (so a missing marker is
+ * reported), and anything else is plain SQL.
+ */
+function isMigraMigration(file: string, content: string, migrationsDir: string | null): boolean {
+  if (basename(file).toLowerCase() === 'migration.sql') return false;
+  const parsed = parseMigration(content);
+  if (parsed.upMarkerLine > 0 || parsed.downMarkerLine > 0) return true;
+  return migrationsDir !== null && sameDir(dirname(file), migrationsDir);
 }
 
 /** Exit codes: 0 clean or warnings only, 1 error-level findings, 2 could not lint. */
@@ -34,20 +105,23 @@ export async function lint(
 ): Promise<number> {
   const format = opts.format ?? 'text';
   const json = format === 'json';
+  const sarif = format === 'sarif';
   const mysqlVersion = opts.mysqlVersion ?? DEFAULT_MYSQL_VERSION;
   const ignore = (opts.ignore ?? '')
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean);
 
+  // A SARIF log on stdout would be read as a scan result, so a failure to
+  // lint goes to stderr only.
   const fail = (message: string): number => {
     if (json) console.log(JSON.stringify({ error: message }));
     else console.error(chalk.red(`  ${message}`));
     return 2;
   };
 
-  if (format !== 'text' && format !== 'json') {
-    return fail(`Unknown --format '${format}': use text or json.`);
+  if (!FORMATS.includes(format)) {
+    return fail(`Unknown --format '${format}': use text, json or sarif.`);
   }
   try {
     parseMysqlVersion(mysqlVersion);
@@ -71,6 +145,9 @@ export async function lint(
       console.log(
         JSON.stringify({ mysqlVersion, files: [], findings: [], summary: empty, client: config.client, mysqlOnly: true, message: note })
       );
+    } else if (sarif) {
+      console.error(chalk.dim(`  ${note}`));
+      console.log(JSON.stringify(toSarif([], findRepoRoot(process.cwd())), null, 2));
     } else {
       console.log(chalk.dim(`  ${note}`));
     }
@@ -79,7 +156,22 @@ export async function lint(
 
   let targets: string[];
   if (files.length > 0) {
-    targets = files;
+    targets = [];
+    for (const path of files) {
+      let isDir: boolean;
+      try {
+        isDir = statSync(path).isDirectory();
+      } catch {
+        return fail(`File not found or not readable: ${path}`);
+      }
+      if (!isDir) {
+        targets.push(path);
+        continue;
+      }
+      const found = sqlFilesIn(path);
+      if (found.length === 0) return fail(`No .sql files in directory: ${path}`);
+      targets.push(...found);
+    }
   } else if (!config) {
     return fail('migra.json not found. Run `migra init`, or pass the files to lint.');
   } else if (opts.all) {
@@ -101,9 +193,13 @@ export async function lint(
 
   if (targets.length === 0) {
     if (json) console.log(JSON.stringify({ mysqlVersion, files: [], findings: [], summary: empty }));
+    else if (sarif) console.log(JSON.stringify(toSarif([], findRepoRoot(process.cwd())), null, 2));
     else console.log(chalk.dim('  No migrations to lint'));
     return 0;
   }
+
+  const migrationsDir = config?.migrationsDir ?? null;
+  const lintOpts = { mysqlVersion, ignore, strict: Boolean(opts.strict) };
 
   const results: FileFindings[] = [];
   for (const file of targets) {
@@ -114,14 +210,19 @@ export async function lint(
     } catch {
       return fail(`File not found or not readable: ${file}`);
     }
-    results.push({ file, findings: lintMigration(content, { mysqlVersion, ignore }) });
+    const findings = isMigraMigration(file, content, migrationsDir)
+      ? lintMigration(content, lintOpts)
+      : lintPlainSql(content, lintOpts);
+    results.push({ file, findings });
   }
 
   const all = results.flatMap((r) => r.findings);
   const count = (s: string) => all.filter((f) => f.severity === s).length;
   const summary = { errors: count('error'), warnings: count('warning'), info: count('info') };
 
-  if (json) {
+  if (sarif) {
+    console.log(JSON.stringify(toSarif(results, findRepoRoot(process.cwd())), null, 2));
+  } else if (json) {
     console.log(
       JSON.stringify(
         {
@@ -138,15 +239,15 @@ export async function lint(
     const paint = { error: chalk.red, warning: chalk.yellow, info: chalk.cyan };
     for (const r of results) {
       if (r.findings.length === 0) {
-        console.log(chalk.green(`  ✓ ${basename(r.file)}`));
+        console.log(chalk.green(`  ✓ ${r.file}`));
         continue;
       }
       console.log(`  ${r.file}`);
       for (const f of r.findings) {
-        console.log(
-          `    ${String(f.line).padStart(4)}  ${paint[f.severity](f.severity.padEnd(7))}  ${f.rule} (${f.section})`
-        );
+        const section = f.section === 'file' ? '' : ` (${f.section})`;
+        console.log(`    ${String(f.line).padStart(4)}  ${paint[f.severity](f.severity.padEnd(7))}  ${f.rule}${section}`);
         console.log(chalk.dim(`          ${f.message}`));
+        console.log(chalk.dim(`          fix: ${f.hint}`));
       }
     }
     console.log(

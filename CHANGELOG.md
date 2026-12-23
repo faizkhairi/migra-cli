@@ -2,6 +2,60 @@
 
 All notable changes to this project are documented in this file.
 
+## Unreleased
+
+### Added
+
+- `migra lint` reads plain `.sql` files and Prisma `migration.sql` as well
+  as migra migrations, and walks a directory argument for `.sql` files
+  (sorted, following symbolic links, skipping `node_modules` and dot
+  directories). A Prisma `migration.sql` is always plain SQL; otherwise a
+  file with a real `-- UP` or `-- DOWN` line, or a file directly in
+  `migrationsDir`, is a migra migration, and any other file is plain SQL,
+  checked as one script without the section rules or `non-atomic-ddl`.
+  Paths need no `migra.json`.
+- Plain SQL honours the mysql client's `DELIMITER` command, read as the
+  client reads it, so a routine written for the mysql client is linted as
+  one statement.
+- New rules: `destructive` (warning: `DROP TABLE`, `DROP DATABASE` /
+  `SCHEMA`, `TRUNCATE`, `ALTER TABLE ... DROP COLUMN / DROP PARTITION /
+  TRUNCATE PARTITION`; not reported in DOWN sections), `unbounded-dml`
+  (error: `UPDATE` or `DELETE` with no top-level `WHERE` and no inner
+  join with a condition),
+  `non-idempotent` (info: an unguarded `CREATE TABLE` or a `CREATE INDEX`
+  in a file whose other statements are written to run again),
+  `blocking-stored-generated-column`, `blocking-spatial-index` and
+  `blocking-partition-change` (errors, from the MySQL 8.0 "Online DDL
+  Operations" tables).
+- `--strict` reports `destructive` as an error.
+- `--format sarif`: a SARIF 2.1.0 log for GitHub code scanning, with one
+  rule per lint rule (level, summary, fix, link to its README section) and
+  repository-relative, forward-slash paths with 1-based lines.
+- Inline suppression: `-- migra-lint-disable-next-line <rule>[, <rule>]`
+  turns the named rules off for the statement on the next line.
+- Every finding carries a fix hint (`hint` in JSON, a `fix:` line in text
+  output).
+
+### Changed
+
+- A directory argument to `migra lint` is now walked for `.sql` files
+  instead of exiting 2 with "Not a file"; exit 2 remains for a directory
+  with no `.sql` file in it.
+- Text output names a clean file by its path, as it already did for a file
+  with findings, so files of the same name can be told apart.
+- `migrationsDir` is matched without regard to case on Windows.
+- Tables created earlier in the same section with a plain `CREATE TABLE`
+  are new and empty, so the lock, rebuild, `no-algorithm-lock` and
+  `unbounded-dml` rules skip a statement that touches only such a table (a
+  Prisma init migration lints clean).
+- The linter splits statements the way `migra up` sends them, so a trigger
+  or routine body (`BEGIN ... END`) is one statement instead of being linted
+  piece by piece.
+- `no-algorithm-lock` names the clause the manual allows for every
+  operation in the statement (`ALGORITHM=INSTANT`, or
+  `ALGORITHM=INPLACE, LOCK=NONE`, or `LOCK=NONE` when they mix) instead of
+  a generic suggestion.
+
 ## 2.1.1
 
 ### Changed
