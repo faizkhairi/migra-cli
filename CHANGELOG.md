@@ -2,6 +2,13 @@
 
 All notable changes to this project are documented in this file.
 
+## Unreleased
+
+### Added
+
+- A write-up of the MySQL lint rules, the new-table exemption and their
+  limits: `docs/mysql-migration-lint.md`.
+
 ## 2.2.0
 
 ### Added

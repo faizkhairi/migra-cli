@@ -138,6 +138,8 @@ run again (`CREATE TABLE IF NOT EXISTS`).
 
 ### MySQL lint
 
+Background and worked examples: [Linting MySQL migrations before they lock a table](docs/mysql-migration-lint.md).
+
 ```bash
 migra lint                         # pending migrations (reads the tracking table, read-only)
 migra lint --all                   # every file in migrationsDir, no database needed
