@@ -122,7 +122,7 @@ So the linter tracks more than creation:
 
 Most doubtful cases are meant to go one way, because a lost exemption costs a finding you can suppress and a wrongly granted one hides a lock on a live table. `destructive` and `mysql-unsupported-if-exists` ignore the exemption entirely.
 
-Two cases still go the wrong way. If you rename or drop a live table and then `CREATE TABLE` under the same name, the new table is treated as unused, so a later lock on it is not reported. And names are compared ignoring case, so on a case-sensitive server creating `Users` also exempts `users`.
+Writing this up turned up two cases that went the wrong way, both fixed in 2.2.1. A table created under a name a live table had just given up (`DROP TABLE users; CREATE TABLE users ...`) kept the lock exemption even after rows were copied into it; now it keeps it only while empty, because once it holds the data it also takes the traffic. And names were compared ignoring case, so on a case-sensitive server creating `Users` also exempted `users`. A grant now needs the exact name, case included, while a drop, rename or row write still matches any case, since those only take an exemption away.
 
 ## What review found
 

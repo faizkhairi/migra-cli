@@ -8,7 +8,7 @@ authors:
 repository-code: "https://github.com/faizkhairi/migra-cli"
 url: "https://www.npmjs.com/package/@faizkhairi/migra-cli"
 license: MIT
-version: 2.2.0
+version: 2.2.1
 date-released: 2026-12-24
 keywords:
   - database
