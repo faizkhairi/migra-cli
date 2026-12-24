@@ -224,12 +224,22 @@ live table (`unbounded-dml`, `explicit-blocking-ddl`, the `blocking-*` rules,
 `column-definition-change`, `table-rebuild`, `no-algorithm-lock`) skip a statement that touches only
 that table, and a Prisma init migration lints clean. `CREATE TABLE IF NOT EXISTS` does not count, because the table
 may already exist, and neither does a `CREATE TABLE` that copies rows in
-(`SELECT`, `TABLE t` or `VALUES ROW(...)`, with or without `AS`) or has a
-`UNION=(...)` option. A later `DROP TABLE` or rename ends the exemption for
-the old name; renaming a new table carries it to the new name, pair by pair.
-A schema-qualified table is matched by its qualified name: `archive.users` is
-not `users`. `mysql-unsupported-if-exists` and `destructive` still apply to
-new tables.
+(`SELECT`, `TABLE t` or `VALUES`, with or without `AS`), has a `UNION=(...)`
+option, or keeps its rows elsewhere (`ENGINE=FEDERATED` or `CONNECTION=`,
+also when set by a later `ALTER TABLE`).
+
+An `INSERT`, `REPLACE`, `LOAD DATA` or `LOAD XML` into a new table, including
+`INSERT ... VALUES` with literal rows, ends its empty status: an `UPDATE` or
+`DELETE` with no `WHERE` on it is reported again, while the lock and rebuild
+rules still skip it. Rows written by a trigger, a routine call or a prepared
+statement are not seen.
+
+A later `DROP TABLE` or rename ends the exemption for the old name; renaming
+a new table carries it, empty or not, to the new name, pair by pair. `USE`
+ends it for every unqualified name. A schema-qualified table is matched by its
+qualified name: `archive.users` is not `users`, and neither is the single
+quoted name `` `archive.users` ``. `mysql-unsupported-if-exists` and
+`destructive` still apply to new tables.
 
 Naming the algorithm turns a silent fallback into an error at run time:
 with `ALGORITHM=INSTANT` or `LOCK=NONE` the server refuses an operation it

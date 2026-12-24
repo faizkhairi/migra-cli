@@ -18,6 +18,7 @@
 import { parseMigration } from './parser.js';
 import {
   BEFORE_NAME,
+  IDENTIFIER,
   QUALIFIED_NAME,
   alterTableClauses,
   executableStatements,
@@ -304,10 +305,11 @@ interface Ctx {
   fkChecksOff: boolean;
   section: Section;
   /**
-   * Tables created by a plain CREATE TABLE earlier in this section. Nothing
-   * reads or writes them yet, so a lock on them blocks no one.
+   * Tables created by a plain CREATE TABLE earlier in this section, by name
+   * key. Nothing else uses them yet, so a lock on them blocks no one. The
+   * value is true while no statement has written rows into the table.
    */
-  created: Set<string>;
+  created: Map<string, boolean>;
 }
 
 // A captured table or index name. The raw name is sliced from the statement's
@@ -346,18 +348,55 @@ const ALTER_RENAME = new RegExp(
 // UNION=(...) option of a MERGE table, which holds its tables' rows. Partition
 // definitions use VALUES LESS THAN and VALUES IN, which do not match. Run on
 // the code after the table name, past the statement's own TABLE keyword.
-const CREATE_WITH_ROWS = /\b(?:SELECT|TABLE|UNION)\b|\bVALUES\s+ROW\b/i;
+const CREATE_WITH_ROWS = /\b(?:SELECT|TABLE|UNION)\b|\bVALUES\b(?!\s*(?:LESS|IN)\b)/i;
 
-/** Compare names without quotes, spaces or case (MySQL on Windows and macOS folds case). */
-function normalizeName(raw: string): string {
-  return raw.replace(/[\x60"\s]/g, '').toLowerCase();
+// Statements that write rows, up to the table name they write to.
+const ROW_WRITE = new RegExp(
+  String.raw`^\s*(?:(?:WITH\b[\s\S]*?\)\s*)?(?:INSERT|REPLACE)(?:\s+(?:LOW_PRIORITY|DELAYED|HIGH_PRIORITY|IGNORE))*(?:\s+INTO${BEFORE_NAME}|${BEFORE_NAME})` +
+    String.raw`|LOAD\s+(?:DATA|XML)\b[\s\S]*?\bINTO\s+TABLE${BEFORE_NAME})(${QUALIFIED_NAME})`,
+  'id'
+);
+
+/** Whether a table definition keeps its rows on another server (FEDERATED, CONNECTION=). */
+function holdsRemoteRows(stmt: SqlStatement): boolean {
+  if (/\bCONNECTION\b\s*=?\s*['"]/i.test(stmt.code)) return true;
+  // The engine name may be quoted, so it is read from the statement's text.
+  return [...stmt.code.matchAll(/\bENGINE\b\s*=?\s*/gi)].some((m) =>
+    /^['"\x60]?FEDERATED\b/i.test(stmt.text.slice(m.index + m[0].length))
+  );
+}
+
+/**
+ * The key a table name is compared by: its dotted parts without quotes, in
+ * lower case (MySQL on Windows and macOS folds case). A part that holds a
+ * space, a dot or other punctuation stays in backticks, so `a.b` as one name
+ * is not the table b in schema a. `at` is the name's place in the statement.
+ */
+function nameKey(stmt: SqlStatement, [start, end]: [number, number]): string {
+  const parts = [...stmt.code.slice(start, end).matchAll(new RegExp(IDENTIFIER, 'g'))].map((m) => {
+    const raw = stmt.text.slice(start + m.index, start + m.index + m[0].length);
+    const quote = raw[0] === '`' || raw[0] === '"' ? raw[0] : '';
+    const value = (quote ? raw.slice(1, -1).split(quote + quote).join(quote) : raw).toLowerCase();
+    return /^[\w$\u0080-\uFFFF]+$/.test(value) ? value : `\`${value.replace(/`/g, '``')}\``;
+  });
+  return parts.join('.');
 }
 
 /** The name captured by `group` of `re`, run on the masked code. */
 function nameIn(stmt: SqlStatement, re: RegExp, group: number): string | null {
   const m = re.exec(stmt.code);
   const at = m?.indices?.[group];
-  return at ? normalizeName(stmt.text.slice(at[0], at[1])) : null;
+  return at ? nameKey(stmt, at) : null;
+}
+
+// The last dotted part of a name key, and so whether it names a schema.
+const LAST_PART = /(?:`(?:[^`]|``)*`|[^.`]+)$/;
+const tableOf = (key: string) => LAST_PART.exec(key)?.[0] ?? key;
+const qualified = (key: string) => tableOf(key) !== key;
+
+/** Whether two names may be one table: a name with no schema matches any schema. */
+function mayBeSame(a: string, b: string): boolean {
+  return a === b || ((!qualified(a) || !qualified(b)) && tableOf(a) === tableOf(b));
 }
 
 /** The table list of a DROP TABLE statement (matched by DROP_TABLE), normalized. */
@@ -367,8 +406,9 @@ function droppedTables(stmt: SqlStatement, m: RegExpExecArray | null): string[] 
   let start = m[0].length;
   for (let i = start; i <= stmt.code.length; i++) {
     if (i === stmt.code.length || stmt.code[i] === ',') {
-      const raw = stmt.text.slice(start, i).replace(/\s+(?:RESTRICT|CASCADE)\s*$/i, '');
-      if (raw.trim()) names.push(normalizeName(raw));
+      const code = stmt.code.slice(start, i).replace(/\s+(?:RESTRICT|CASCADE)\s*$/i, '');
+      const name = nameKey(stmt, [start, start + code.length]);
+      if (name) names.push(name);
       start = i + 1;
     }
   }
@@ -377,7 +417,7 @@ function droppedTables(stmt: SqlStatement, m: RegExpExecArray | null): string[] 
 
 /** The [old, new] name pairs a RENAME TABLE or ALTER TABLE ... RENAME statement renames. */
 function renames(stmt: SqlStatement): [string, string][] {
-  const name = (at: [number, number]) => normalizeName(stmt.text.slice(at[0], at[1]));
+  const name = (at: [number, number]) => nameKey(stmt, at);
   const header = RENAME_TABLE.exec(stmt.code);
   if (header) {
     // Blank `RENAME TABLE` so it cannot read as part of the first pair.
@@ -394,12 +434,9 @@ function renames(stmt: SqlStatement): [string, string][] {
  * matches any schema here, so a doubtful case loses the exemption. Granting or
  * carrying the exemption takes the exact name instead.
  */
-function forget(created: Set<string>, name: string): void {
-  const table = (n: string) => n.slice(n.lastIndexOf('.') + 1);
-  for (const other of created) {
-    if (other === name || ((!other.includes('.') || !name.includes('.')) && table(other) === table(name))) {
-      created.delete(other);
-    }
+function forget(created: Map<string, boolean>, name: string): void {
+  for (const other of created.keys()) {
+    if (mayBeSame(other, name)) created.delete(other);
   }
 }
 
@@ -880,7 +917,7 @@ function lintUnboundedDml(stmt: SqlStatement, ctx: Ctx, emit: Emit): void {
   const table = nameIn(stmt, verb === 'UPDATE' ? UPDATE_NAME : DELETE_NAME, 1);
   // A new table is empty, but only a single-table statement touches it alone.
   const single = !refs.includes(',') && !JOIN_KEYWORD.test(refs);
-  if (table !== null && single && ctx.created.has(table)) return;
+  if (table !== null && single && ctx.created.get(table)) return;
   emit(
     'unbounded-dml',
     stmt.line,
@@ -933,7 +970,7 @@ export function lintSql(
     versionText,
     fkChecksOff: false,
     section,
-    created: new Set(),
+    created: new Map(),
   };
   const ignore = new Set(opts.ignore ?? []);
   const findings: LintFinding[] = [];
@@ -956,6 +993,12 @@ export function lintSql(
 
     if (/^SET\b/i.test(flat)) {
       trackForeignKeyChecks(flat, ctx);
+      continue;
+    }
+
+    // After USE, an unqualified name means a table in another database.
+    if (/^USE\b/i.test(flat)) {
+      for (const name of ctx.created.keys()) if (!qualified(name)) ctx.created.delete(name);
       continue;
     }
 
@@ -1003,11 +1046,11 @@ export function lintSql(
     // earlier ones left.
     const inUse: [string, string][] = [];
     for (const [from, to] of renames(stmt)) {
-      const fresh = ctx.created.has(from);
-      if (!fresh) inUse.push([from, to]);
+      const empty = ctx.created.get(from);
+      if (empty === undefined) inUse.push([from, to]);
       forget(ctx.created, from);
       forget(ctx.created, to);
-      if (fresh) ctx.created.add(to);
+      if (empty !== undefined) ctx.created.set(to, empty);
     }
     if (inUse.length > 0 && section !== 'down') {
       emit(
@@ -1018,10 +1061,22 @@ export function lintSql(
     }
 
     // Recorded after the statement is linted. IF NOT EXISTS may find an
-    // existing table that is in use, and CREATE TABLE ... SELECT is not
-    // empty, so only a plain CREATE TABLE counts.
-    if (create && !create[2] && createdName !== null && !CREATE_WITH_ROWS.test(stmt.code.slice(create[0].length))) {
-      ctx.created.add(createdName);
+    // existing table that is in use, CREATE TABLE ... SELECT is not empty and
+    // a FEDERATED table has another server's rows: only a plain one counts.
+    if (
+      create &&
+      !create[2] &&
+      createdName !== null &&
+      !CREATE_WITH_ROWS.test(stmt.code.slice(create[0].length)) &&
+      !holdsRemoteRows(stmt)
+    ) {
+      ctx.created.set(createdName, true);
+    }
+    const altered = clauses ? nameIn(stmt, ALTER_NAME, 1) : null;
+    if (altered !== null && holdsRemoteRows(stmt)) forget(ctx.created, altered);
+    const written = nameIn(stmt, ROW_WRITE, 1);
+    if (written !== null) {
+      for (const name of ctx.created.keys()) if (mayBeSame(name, written)) ctx.created.set(name, false);
     }
     for (const name of dropped) forget(ctx.created, name);
   }

@@ -18,8 +18,6 @@
  */
 
 import {
-  BEFORE_NAME,
-  QUALIFIED_NAME,
   maskSql,
   splitStatements,
   splitTopLevel,
@@ -46,10 +44,14 @@ export interface SafetyOptions {
 }
 
 const NON_COLUMN_DROP = /^DROP (?:INDEX|KEY|PRIMARY|FOREIGN|CONSTRAINT|CHECK|PARTITION|DEFAULT)\b/i;
-// The same name grammar as the lint rules (sql.ts): quoted names need no space
-// around them, and a schema-qualified name may have spaces around the dot.
+// Wider than the lint rules' name grammar (sql.ts), because missing a prompt is
+// worse here: [bracketed] and 'single-quoted' names, up to three dotted parts
+// and PostgreSQL's `name *`. Quoted names need no space around them.
+const NAME_PART = String.raw`(?:\x60[^\x60]*\x60|"[^"]*"|'[^']*'|\[(?:[^\]]|\]\])*\]|[\w$\u0080-\uFFFF]+)`;
+const TABLE_NAME = String.raw`${NAME_PART}(?:\s*\.\s*${NAME_PART}){0,2}(?:\s*\*)?`;
+const GAP = String.raw`(?:\s+|(?=[\x60"'\[]))`;
 const ALTER_TABLE_HEAD = new RegExp(
-  String.raw`\bALTER (?:ONLINE |IGNORE )?TABLE${BEFORE_NAME}(?:IF EXISTS${BEFORE_NAME})?(?:ONLY )?${QUALIFIED_NAME}\s*`,
+  String.raw`\bALTER (?:ONLINE |IGNORE )?TABLE${GAP}(?:IF EXISTS${GAP})?(?:ONLY${GAP})?${TABLE_NAME}\s*`,
   'gi'
 );
 // The pattern before the shared grammar: any non-space token as the name. It

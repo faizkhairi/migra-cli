@@ -498,3 +498,67 @@ describe('rename-table: chains', () => {
     expect(message).not.toContain('a to b');
   });
 });
+
+describe('new-table exemption: tables that are not new and empty', () => {
+  const dml = (sql: string) =>
+    lintPlainSql(sql)
+      .filter((f) => f.rule === 'unbounded-dml')
+      .map((f) => f.line);
+
+  it('does not exempt a table created AS VALUES without ROW', () => {
+    expect(dml('CREATE TABLE a AS VALUES (1);\nDELETE FROM a;')).toEqual([2]);
+    expect(dml('CREATE TABLE a (id INT) AS VALUES (1),(2);\nDELETE FROM a;')).toEqual([2]);
+    expect(dml('CREATE TABLE a (id INT) PARTITION BY LIST (id) (PARTITION p VALUES IN (1));\nDELETE FROM a;')).toEqual([]);
+  });
+
+  it('keeps the spaces inside a quoted name', () => {
+    expect(dml('CREATE TABLE `user s` (id INT);\nDELETE FROM users;')).toEqual([2]);
+    expect(dml('CREATE TABLE `user s` (id INT);\nDELETE FROM `user s`;')).toEqual([]);
+  });
+
+  it('does not read a dot inside one quoted name as a schema separator', () => {
+    expect(dml('CREATE TABLE `archive.users` (id INT);\nDELETE FROM archive.users;')).toEqual([2]);
+    expect(dml('CREATE TABLE `archive.users` (id INT);\nDELETE FROM `archive.users`;')).toEqual([]);
+    expect(dml('CREATE TABLE `archive` . users (id INT);\nDELETE FROM archive./* x */`users`;')).toEqual([]);
+  });
+
+  it('ends the exemption for unqualified names on USE', () => {
+    expect(dml('CREATE TABLE users (id INT);\nUSE archive;\nDELETE FROM users;')).toEqual([3]);
+    expect(dml('CREATE TABLE db.users (id INT);\nUSE archive;\nDELETE FROM db.users;')).toEqual([]);
+  });
+
+  it('does not exempt a table that holds remote rows', () => {
+    const remote = "CONNECTION='mysql://u@h/db/t'";
+    expect(dml(`CREATE TABLE a (id INT) ENGINE=FEDERATED ${remote};\nDELETE FROM a;`)).toEqual([2]);
+    expect(dml("CREATE TABLE a (id INT) ENGINE='federated';\nDELETE FROM a;")).toEqual([2]);
+    expect(dml(`CREATE TABLE a (id INT) ${remote};\nDELETE FROM a;`)).toEqual([2]);
+    expect(dml(`CREATE TABLE a (id INT);\nALTER TABLE a ENGINE=FEDERATED ${remote};\nDELETE FROM a;`)).toEqual([3]);
+    expect(dml('CREATE TABLE a (connection VARCHAR(9)) ENGINE=InnoDB;\nDELETE FROM a;')).toEqual([]);
+  });
+
+  it('ends the empty status when rows are written, under every later name', () => {
+    expect(
+      dml(
+        'CREATE TABLE u_new (id INT);\nINSERT INTO u_new SELECT * FROM users;\nRENAME TABLE users TO u_old, u_new TO users;\nDELETE FROM users;'
+      )
+    ).toEqual([4]);
+    for (const write of [
+      'INSERT INTO a SELECT * FROM b',
+      'INSERT INTO a TABLE b',
+      'INSERT IGNORE a VALUES (1)',
+      'INSERT INTO`a`(id) VALUES (1)',
+      'REPLACE INTO a VALUES (1)',
+      "LOAD DATA LOCAL INFILE '/tmp/x' INTO TABLE a",
+      'WITH c AS (SELECT 1) INSERT INTO a SELECT * FROM c',
+      'INSERT INTO db.a VALUES (1)',
+    ]) {
+      expect(dml(`CREATE TABLE a (id INT);\n${write};\nUPDATE a SET id = 1;`), write).toEqual([3]);
+    }
+    expect(dml('CREATE TABLE a (id INT);\nINSERT INTO b VALUES (1);\nDELETE FROM a;')).toEqual([]);
+  });
+
+  it('keeps the lock-hazard exemption on a new table that has rows', () => {
+    const sql = 'CREATE TABLE a (id INT);\nINSERT INTO a VALUES (1);\nALTER TABLE a MODIFY id BIGINT;';
+    expect(lintPlainSql(sql).map((f) => f.rule)).toEqual([]);
+  });
+});

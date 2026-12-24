@@ -541,7 +541,7 @@ export function squash(code: string): string {
 // A table or index name in masked code: quoted (its content is masked to
 // `_`, a doubled quote to `__`) or unquoted, which MySQL lets hold any of
 // U+0080..U+FFFF, optionally qualified by a schema.
-const IDENTIFIER = String.raw`(?:\x60[^\x60]*\x60|"[^"]*"|[\w$\u0080-\uFFFF]+)`;
+export const IDENTIFIER = String.raw`(?:\x60[^\x60]*\x60|"[^"]*"|[\w$\u0080-\uFFFF]+)`;
 export const QUALIFIED_NAME = String.raw`${IDENTIFIER}(?:\s*\.\s*${IDENTIFIER})?`;
 // Between a keyword and a name: spaces, or nothing before a quoted name.
 export const BEFORE_NAME = String.raw`(?:\s+|(?=[\x60"]))`;

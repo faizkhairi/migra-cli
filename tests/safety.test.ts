@@ -324,3 +324,39 @@ describe('checkSafety: adjacent string literals', () => {
     expect(checkSafety("SET @a = 'DROP ', @b = 'TABLE users';", { dialect: 'mysql' })).toEqual([]);
   });
 });
+
+describe('checkSafety: ALTER TABLE name forms', () => {
+  const drops = (sql: string, dialect?: 'sqlite') => checkSafety(sql, { dialect }).map((w) => w.label);
+  const expectDrop = (statements: string[]) => {
+    for (const sql of statements) {
+      expect(drops(sql), sql).toEqual(['DROP COLUMN']);
+      expect(drops(sql, 'sqlite'), `sqlite: ${sql}`).toEqual(['DROP COLUMN']);
+    }
+  };
+
+  it('reads a bracketed name that holds a space', () => {
+    expectDrop(['ALTER TABLE [user accounts] DROP email']);
+  });
+
+  it('needs no space around a bracketed or single-quoted name', () => {
+    expectDrop([
+      'ALTER TABLE [users]DROP email',
+      'ALTER TABLE[users] DROP email',
+      "ALTER TABLE 'users'DROP email",
+      "ALTER TABLE'users' DROP email",
+    ]);
+  });
+
+  it('reads spaced dots and three-part names', () => {
+    expectDrop([
+      "ALTER TABLE 'main' . 'users' DROP email",
+      'ALTER TABLE main . [users] DROP email',
+      'ALTER TABLE [dbo] . [users] DROP email',
+      'ALTER TABLE db . s . t DROP email',
+    ]);
+  });
+
+  it('reads the PostgreSQL descendant marker', () => {
+    expectDrop(['ALTER TABLE users * DROP email', 'ALTER TABLE ONLY users * DROP email']);
+  });
+});

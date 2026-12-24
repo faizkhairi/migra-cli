@@ -53,9 +53,12 @@ All notable changes to this project are documented in this file.
   are new and empty, so the lock, rebuild, `no-algorithm-lock` and
   `unbounded-dml` rules skip a statement that touches only such a table (a
   Prisma init migration lints clean). A `CREATE TABLE` that copies rows in
-  (`SELECT`, `TABLE t` or `VALUES ROW(...)`, with or without `AS`) does not
-  count, a schema-qualified name is not the same table as an unqualified one,
-  and a drop or rename ends the exemption for the old name.
+  (`SELECT`, `TABLE t` or `VALUES`, with or without `AS`), a `UNION=(...)`
+  table and a FEDERATED or `CONNECTION=` table do not count. Writing rows
+  into a new table (`INSERT`, `REPLACE`, `LOAD DATA`, `LOAD XML`) ends the
+  `unbounded-dml` exemption only. A schema-qualified name is not the same
+  table as an unqualified one, `USE` ends the exemption for unqualified
+  names, and a drop or rename ends it for the old name.
 - The linter splits statements the way `migra up` sends them, so a trigger
   or routine body (`BEGIN ... END`) is one statement instead of being linted
   piece by piece.
@@ -66,7 +69,7 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
-- `migra up` now asks for confirmation on `ALTER TABLE ... DROP <column>` (no `COLUMN` keyword) when the table name is quoted with no space around it (``ALTER TABLE`users` DROP email``) or schema-qualified with spaces around the dot (`app . users`). Before, those forms skipped the prompt. Every name form the earlier pattern caught (SQLite `[users]` and `'users'`, three-part names) still asks.
+- `migra up` now asks for confirmation on `ALTER TABLE ... DROP <column>` (no `COLUMN` keyword) when the table name is quoted with no space around it (``ALTER TABLE`users` DROP email``) or schema-qualified with spaces around the dot (`app . users`). Before, those forms skipped the prompt. Every name form the earlier pattern caught (SQLite `[users]` and `'users'`, three-part names) still asks. It also asks after a bracketed name that holds a space (`[user accounts]`), a bracketed or single-quoted name with no space around it, spaced dots in bracketed, single-quoted or three-part names, and PostgreSQL's `ALTER TABLE users * DROP email`.
 
 ## 2.1.1
 
