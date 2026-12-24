@@ -310,6 +310,11 @@ interface Ctx {
    * value is true while no statement has written rows into the table.
    */
   created: Map<string, boolean>;
+  /**
+   * Names a table in use gave up earlier in this section (renamed away or
+   * dropped). A new table renamed onto one of them takes over a live name.
+   */
+  vacated: Set<string>;
 }
 
 // A captured table or index name. The raw name is sliced from the statement's
@@ -351,6 +356,11 @@ const ALTER_RENAME = new RegExp(
 const CREATE_WITH_ROWS = /\b(?:SELECT|TABLE|UNION)\b|\bVALUES\b(?!\s*(?:LESS|IN)\b)/i;
 
 // Statements that write rows, up to the table name they write to.
+// The other table of ALTER TABLE ... EXCHANGE PARTITION p WITH TABLE t.
+const EXCHANGE_WITH = new RegExp(
+  String.raw`\bEXCHANGE\s+PARTITION\s+\S+\s+WITH\s+TABLE${BEFORE_NAME}` + NAME,
+  'id'
+);
 const ROW_WRITE = new RegExp(
   String.raw`^\s*(?:(?:WITH\b[\s\S]*?\)\s*)?(?:INSERT|REPLACE)(?:\s+(?:LOW_PRIORITY|DELAYED|HIGH_PRIORITY|IGNORE))*(?:\s+INTO${BEFORE_NAME}|${BEFORE_NAME})` +
     String.raw`|LOAD\s+(?:DATA|XML)\b[\s\S]*?\bINTO\s+TABLE${BEFORE_NAME})(${QUALIFIED_NAME})`,
@@ -971,6 +981,7 @@ export function lintSql(
     fkChecksOff: false,
     section,
     created: new Map(),
+    vacated: new Set(),
   };
   const ignore = new Set(opts.ignore ?? []);
   const findings: LintFinding[] = [];
@@ -1044,15 +1055,19 @@ export function lintSql(
 
     // RENAME TABLE runs its pairs in order, so each one sees the names the
     // earlier ones left.
-    // A new table renamed onto a name that a table in use just gave up (the
-    // swap pattern) is live from then on, so it loses the exemption.
+    // A new table renamed onto a name that a table in use gave up, in this
+    // statement or an earlier one (the swap pattern), is live from then on, so
+    // it loses the exemption. A name with no schema matches any schema here.
     const inUse: [string, string][] = [];
     for (const [from, to] of renames(stmt)) {
       const empty = ctx.created.get(from);
-      if (empty === undefined) inUse.push([from, to]);
+      if (empty === undefined) {
+        inUse.push([from, to]);
+        ctx.vacated.add(from);
+      }
       forget(ctx.created, from);
       forget(ctx.created, to);
-      const swappedIn = inUse.some(([liveFrom]) => liveFrom === to);
+      const swappedIn = [...ctx.vacated].some((name) => mayBeSame(name, to));
       if (empty !== undefined && !swappedIn) ctx.created.set(to, empty);
     }
     if (inUse.length > 0 && section !== 'down') {
@@ -1077,11 +1092,21 @@ export function lintSql(
     }
     const altered = clauses ? nameIn(stmt, ALTER_NAME, 1) : null;
     if (altered !== null && holdsRemoteRows(stmt)) forget(ctx.created, altered);
+    // EXCHANGE PARTITION swaps rows between the two tables, and UNION= points
+    // a MERGE table at other tables' rows: neither table is empty afterwards.
+    if (altered !== null && clauses!.some((c) => /^(?:EXCHANGE|UNION)\b/i.test(squash(c)))) {
+      forget(ctx.created, altered);
+      const exchanged = nameIn(stmt, EXCHANGE_WITH, 1);
+      if (exchanged !== null) forget(ctx.created, exchanged);
+    }
     const written = nameIn(stmt, ROW_WRITE, 1);
     if (written !== null) {
       for (const name of ctx.created.keys()) if (mayBeSame(name, written)) ctx.created.set(name, false);
     }
-    for (const name of dropped) forget(ctx.created, name);
+    for (const name of dropped) {
+      if (!ctx.created.has(name)) ctx.vacated.add(name);
+      forget(ctx.created, name);
+    }
   }
 
   // migra runs a migration file in one transaction; a plain .sql file is run

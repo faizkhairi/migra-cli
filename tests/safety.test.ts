@@ -359,4 +359,14 @@ describe('checkSafety: ALTER TABLE name forms', () => {
   it('reads the PostgreSQL descendant marker', () => {
     expectDrop(['ALTER TABLE users * DROP email', 'ALTER TABLE ONLY users * DROP email']);
   });
+
+  it('reads the MariaDB lock-wait and online flags', () => {
+    expectDrop([
+      'ALTER TABLE t WAIT 10 DROP c',
+      'ALTER TABLE t NOWAIT DROP c',
+      'ALTER ONLINE IGNORE TABLE t DROP c',
+      'ALTER OFFLINE TABLE t DROP c',
+      'ALTER IGNORE ONLINE TABLE `t` NOWAIT DROP c',
+    ]);
+  });
 });

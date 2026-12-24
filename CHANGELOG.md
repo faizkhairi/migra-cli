@@ -59,8 +59,10 @@ All notable changes to this project are documented in this file.
   `unbounded-dml` exemption only. A schema-qualified name is not the same
   table as an unqualified one, `USE` ends the exemption for unqualified
   names, and a drop or rename ends it for the old name. A new table renamed
-  onto the name of a table in use (`RENAME TABLE users TO u_old, u_new TO
-  users`) loses the exemption, because it is the live table from then on.
+  onto a name that a table in use gave up, in the same statement or an
+  earlier one (`RENAME TABLE users TO u_old, u_new TO users`, or a drop and
+  then a rename), loses the exemption, because it is the live table from then
+  on. `EXCHANGE PARTITION` and `UNION=` end it for the tables involved.
 - The linter splits statements the way `migra up` sends them, so a trigger
   or routine body (`BEGIN ... END`) is one statement instead of being linted
   piece by piece.
@@ -71,7 +73,7 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
-- `migra up` now asks for confirmation on `ALTER TABLE ... DROP <column>` (no `COLUMN` keyword) when the table name is quoted with no space around it (``ALTER TABLE`users` DROP email``) or schema-qualified with spaces around the dot (`app . users`). Before, those forms skipped the prompt. Every name form the earlier pattern caught (SQLite `[users]` and `'users'`, three-part names) still asks. It also asks after a bracketed name that holds a space (`[user accounts]`), a bracketed or single-quoted name with no space around it, spaced dots in bracketed, single-quoted or three-part names, and PostgreSQL's `ALTER TABLE users * DROP email`.
+- `migra up` now asks for confirmation on `ALTER TABLE ... DROP <column>` (no `COLUMN` keyword) when the table name is quoted with no space around it (``ALTER TABLE`users` DROP email``) or schema-qualified with spaces around the dot (`app . users`). Before, those forms skipped the prompt. Every name form the earlier pattern caught (SQLite `[users]` and `'users'`, three-part names) still asks. It also asks after a bracketed name that holds a space (`[user accounts]`), a bracketed or single-quoted name with no space around it, spaced dots in bracketed, single-quoted or three-part names, PostgreSQL's `ALTER TABLE users * DROP email`, and MariaDB's `WAIT n`, `NOWAIT`, `OFFLINE` and combined `ONLINE IGNORE` flags.
 
 ## 2.1.1
 

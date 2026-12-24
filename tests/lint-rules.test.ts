@@ -569,4 +569,32 @@ describe('new-table exemption: tables that are not new and empty', () => {
     expect(rules).toContainEqual(['unbounded-dml', 4]);
     expect(rules.some(([rule, line]) => line === 3 && rule !== 'no-algorithm-lock')).toBe(true);
   });
+
+  const tail = (name: string) =>
+    `ALTER TABLE ${name} ADD INDEX i(a), ALGORITHM=COPY;\nDELETE FROM ${name};`;
+  const exempt = (sql: string) => {
+    const found = lintPlainSql(sql).map((f) => f.rule);
+    return !found.includes('explicit-blocking-ddl') && !found.includes('unbounded-dml');
+  };
+
+  it('ends the exemption on a swap that mixes qualified and unqualified names', () => {
+    expect(exempt(`CREATE TABLE u_new (a INT);\nRENAME TABLE app.users TO app.u_old, u_new TO users;\n${tail('users')}`)).toBe(false);
+    expect(exempt(`CREATE TABLE u_new (a INT);\nRENAME TABLE users TO u_old, u_new TO app.users;\n${tail('app.users')}`)).toBe(false);
+  });
+
+  it('ends the exemption on a swap split over two statements', () => {
+    expect(exempt(`CREATE TABLE u_new (a INT);\nRENAME TABLE users TO u_old;\nRENAME TABLE u_new TO users;\n${tail('users')}`)).toBe(false);
+    expect(exempt(`CREATE TABLE u_new (a INT);\nALTER TABLE users RENAME TO u_old;\nALTER TABLE u_new RENAME TO users;\n${tail('users')}`)).toBe(false);
+    expect(exempt(`CREATE TABLE u_new (a INT);\nDROP TABLE users;\nRENAME TABLE u_new TO users;\n${tail('users')}`)).toBe(false);
+  });
+
+  it('keeps the exemption when a new table is renamed onto a name nothing used', () => {
+    expect(exempt(`CREATE TABLE u_new (a INT);\nRENAME TABLE u_new TO fresh;\n${tail('fresh')}`)).toBe(true);
+  });
+
+  it('ends the exemption when a partition exchange or UNION= brings rows in', () => {
+    expect(exempt(`CREATE TABLE users (a INT);\nALTER TABLE live EXCHANGE PARTITION p0 WITH TABLE users;\n${tail('users')}`)).toBe(false);
+    expect(exempt(`CREATE TABLE users (a INT) PARTITION BY HASH(a) PARTITIONS 2;\nALTER TABLE users EXCHANGE PARTITION p0 WITH TABLE live;\n${tail('users')}`)).toBe(false);
+    expect(exempt(`CREATE TABLE users (a INT) ENGINE=MERGE;\nALTER TABLE users UNION=(live);\n${tail('users')}`)).toBe(false);
+  });
 });

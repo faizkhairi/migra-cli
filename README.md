@@ -236,7 +236,8 @@ statement are not seen.
 
 A later `DROP TABLE` or rename ends the exemption for the old name; renaming
 a new table carries it, empty or not, to the new name, pair by pair, except
-onto a name that a table in use gives up in the same statement (a swap). `USE`
+onto a name that a table in use gave up earlier in the file (a swap).
+`EXCHANGE PARTITION` and `UNION=` end it for the tables involved. `USE`
 ends it for every unqualified name. A schema-qualified table is matched by its
 qualified name: `archive.users` is not `users`, and neither is the single
 quoted name `` `archive.users` ``. `mysql-unsupported-if-exists` and
