@@ -223,11 +223,13 @@ A table created earlier in the same file or section with a plain
 live table (`unbounded-dml`, `explicit-blocking-ddl`, the `blocking-*` rules,
 `column-definition-change`, `table-rebuild`, `no-algorithm-lock`) skip a statement that touches only
 that table, and a Prisma init migration lints clean. `CREATE TABLE IF NOT EXISTS` does not count, because the table
-may already exist, and neither does `CREATE TABLE ... SELECT` (or `AS TABLE`
-/ `AS VALUES`), which starts with rows. A later `DROP TABLE` or rename ends
-the exemption for the old name; renaming a new table carries it to the new
-name. `mysql-unsupported-if-exists` and `destructive` still apply to new
-tables.
+may already exist, and neither does a `CREATE TABLE` that copies rows in
+(`SELECT`, `TABLE t` or `VALUES ROW(...)`, with or without `AS`) or has a
+`UNION=(...)` option. A later `DROP TABLE` or rename ends the exemption for
+the old name; renaming a new table carries it to the new name, pair by pair.
+A schema-qualified table is matched by its qualified name: `archive.users` is
+not `users`. `mysql-unsupported-if-exists` and `destructive` still apply to
+new tables.
 
 Naming the algorithm turns a silent fallback into an error at run time:
 with `ALGORITHM=INSTANT` or `LOCK=NONE` the server refuses an operation it

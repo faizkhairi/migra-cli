@@ -341,8 +341,12 @@ const ALTER_RENAME = new RegExp(
   String.raw`\bRENAME(?!\s+(?:COLUMN|INDEX|KEY)\b)(?:\s*=\s*|\s+(?:TO|AS)${BEFORE_NAME}|${BEFORE_NAME})` + NAME,
   'id'
 );
-// A CREATE TABLE that copies rows in: ... SELECT, AS TABLE t, AS VALUES ROW(...).
-const CREATE_WITH_ROWS = /\bSELECT\b|\bAS\s*\(?\s*(?:TABLE|VALUES)\b/i;
+// A CREATE TABLE that copies rows in has a query expression after its name,
+// with or without AS: SELECT, TABLE t or VALUES ROW(...). UNION covers the
+// UNION=(...) option of a MERGE table, which holds its tables' rows. Partition
+// definitions use VALUES LESS THAN and VALUES IN, which do not match. Run on
+// the code after the table name, past the statement's own TABLE keyword.
+const CREATE_WITH_ROWS = /\b(?:SELECT|TABLE|UNION)\b|\bVALUES\s+ROW\b/i;
 
 /** Compare names without quotes, spaces or case (MySQL on Windows and macOS folds case). */
 function normalizeName(raw: string): string {
@@ -386,19 +390,17 @@ function renames(stmt: SqlStatement): [string, string][] {
 }
 
 /**
- * Remove a dropped or renamed table from the new ones, and say whether it was
- * one. A name with no schema matches any schema, so a doubtful case loses the
- * exemption.
+ * Remove a dropped or renamed table from the new ones. A name with no schema
+ * matches any schema here, so a doubtful case loses the exemption. Granting or
+ * carrying the exemption takes the exact name instead.
  */
-function forget(created: Set<string>, name: string): boolean {
+function forget(created: Set<string>, name: string): void {
   const table = (n: string) => n.slice(n.lastIndexOf('.') + 1);
-  let found = false;
   for (const other of created) {
     if (other === name || ((!other.includes('.') || !name.includes('.')) && table(other) === table(name))) {
-      found = created.delete(other);
+      created.delete(other);
     }
   }
-  return found;
 }
 
 /** Masked code with everything inside parentheses blanked, squashed. */
@@ -997,8 +999,16 @@ export function lintSql(
       lintCreateIndex(stmt, flat, ctx, emit);
     }
 
-    const renamed = renames(stmt);
-    const inUse = renamed.filter(([from]) => !ctx.created.has(from));
+    // RENAME TABLE runs its pairs in order, so each one sees the names the
+    // earlier ones left.
+    const inUse: [string, string][] = [];
+    for (const [from, to] of renames(stmt)) {
+      const fresh = ctx.created.has(from);
+      if (!fresh) inUse.push([from, to]);
+      forget(ctx.created, from);
+      forget(ctx.created, to);
+      if (fresh) ctx.created.add(to);
+    }
     if (inUse.length > 0 && section !== 'down') {
       emit(
         'rename-table',
@@ -1010,15 +1020,10 @@ export function lintSql(
     // Recorded after the statement is linted. IF NOT EXISTS may find an
     // existing table that is in use, and CREATE TABLE ... SELECT is not
     // empty, so only a plain CREATE TABLE counts.
-    if (create && !create[2] && createdName !== null && !CREATE_WITH_ROWS.test(stmt.code)) {
+    if (create && !create[2] && createdName !== null && !CREATE_WITH_ROWS.test(stmt.code.slice(create[0].length))) {
       ctx.created.add(createdName);
     }
     for (const name of dropped) forget(ctx.created, name);
-    for (const [from, to] of renamed) {
-      const fresh = forget(ctx.created, from);
-      forget(ctx.created, to);
-      if (fresh) ctx.created.add(to);
-    }
   }
 
   // migra runs a migration file in one transaction; a plain .sql file is run

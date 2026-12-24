@@ -52,8 +52,10 @@ All notable changes to this project are documented in this file.
 - Tables created earlier in the same section with a plain `CREATE TABLE`
   are new and empty, so the lock, rebuild, `no-algorithm-lock` and
   `unbounded-dml` rules skip a statement that touches only such a table (a
-  Prisma init migration lints clean). `CREATE TABLE ... SELECT` does not
-  count, and a drop or rename ends the exemption for the old name.
+  Prisma init migration lints clean). A `CREATE TABLE` that copies rows in
+  (`SELECT`, `TABLE t` or `VALUES ROW(...)`, with or without `AS`) does not
+  count, a schema-qualified name is not the same table as an unqualified one,
+  and a drop or rename ends the exemption for the old name.
 - The linter splits statements the way `migra up` sends them, so a trigger
   or routine body (`BEGIN ... END`) is one statement instead of being linted
   piece by piece.

@@ -446,3 +446,55 @@ describe('suppression parsing', () => {
     ]);
   });
 });
+
+describe('new-table exemption: rows copied without AS', () => {
+  const dml = (sql: string) => plain(sql).filter((f) => f[0] === 'unbounded-dml').map((f) => f[1]);
+
+  it.each([
+    'CREATE TABLE a TABLE users',
+    'CREATE TABLE a VALUES ROW(1)',
+    'CREATE TABLE a (TABLE users)',
+    'CREATE TABLE a IGNORE TABLE users',
+    'CREATE TABLE a REPLACE TABLE users',
+    'CREATE TABLE a (id INT) ENGINE=InnoDB TABLE`users`',
+  ])('is not granted to %s', (stmt) => {
+    expect(dml(`${stmt};\nDELETE FROM a;`)).toEqual([2]);
+  });
+
+  it.each([
+    'CREATE TABLE a (id INT)',
+    'CREATE TEMPORARY TABLE a (id INT) TABLESPACE ts',
+    'CREATE TABLE a (id INT) PARTITION BY RANGE (id) (PARTITION p0 VALUES LESS THAN (10))',
+  ])('is still granted to %s', (stmt) => {
+    expect(dml(`${stmt};\nDELETE FROM a;`)).toEqual([]);
+  });
+});
+
+describe('new-table exemption: schema-qualified names', () => {
+  const dml = (sql: string) => plain(sql).filter((f) => f[0] === 'unbounded-dml').map((f) => f[1]);
+
+  it('does not carry it from a qualified new table to an old table of the same name', () => {
+    expect(dml('CREATE TABLE archive.users (id INT);\nRENAME TABLE users TO old_users;\nDELETE FROM old_users;')).toEqual([3]);
+  });
+
+  it('matches a qualified name however it is quoted or cased', () => {
+    expect(dml('CREATE TABLE Archive.Users (id INT);\nRENAME TABLE `archive`.`users` TO old_users;\nDELETE FROM old_users;')).toEqual([]);
+  });
+});
+
+describe('rename-table: chains', () => {
+  const found = (sql: string) => plain(sql).filter((f) => f[0] === 'rename-table');
+
+  it('follows a chain of renames from a new table, pair by pair', () => {
+    expect(found('CREATE TABLE a (id INT);\nRENAME TABLE a TO b, b TO c;')).toEqual([]);
+    expect(plain('CREATE TABLE a (id INT);\nRENAME TABLE a TO b, b TO c;\nDELETE FROM c;')).toEqual([]);
+  });
+
+  it('still warns for an old table, naming only the old one', () => {
+    expect(found('RENAME TABLE x TO y;')).toEqual([['rename-table', 1, 'warning']]);
+    const f = lintPlainSql('CREATE TABLE a (id INT);\nRENAME TABLE a TO b, x TO y;', { mysqlVersion: V });
+    const message = f.find((x) => x.rule === 'rename-table')!.message;
+    expect(message).toContain('x to y');
+    expect(message).not.toContain('a to b');
+  });
+});
