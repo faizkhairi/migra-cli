@@ -319,8 +319,8 @@ result per finding, with a forward-slash path relative to the repository
 root and a 1-based line. When linting cannot run, the error goes to stderr
 only and the exit code is 2, so stdout never holds a half-written log.
 
-The workflow below uses the published package. `--format sarif` ships in the
-first release after 2.1.1, so it needs that release or later.
+The workflow below uses the published package. `--format sarif` needs 2.2.0
+or later.
 
 ```yaml
 name: migration lint
