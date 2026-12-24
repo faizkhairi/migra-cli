@@ -52,6 +52,10 @@ const ALTER_TABLE_HEAD = new RegExp(
   String.raw`\bALTER (?:ONLINE |IGNORE )?TABLE${BEFORE_NAME}(?:IF EXISTS${BEFORE_NAME})?(?:ONLY )?${QUALIFIED_NAME}\s*`,
   'gi'
 );
+// The pattern before the shared grammar: any non-space token as the name. It
+// also covers names the grammar does not know ([users], 'users', a.b.c), so a
+// statement either pattern reads as a DROP still asks for confirmation.
+const ALTER_TABLE_HEAD_LOOSE = /\bALTER (?:ONLINE |IGNORE )?TABLE (?:IF EXISTS )?(?:ONLY )?\S+ ?/gi;
 const DYNAMIC_SQL =
   /^(?:PREPARE|SET|EXECUTE|EXEC|DO|CREATE (?:OR REPLACE )?(?:DEFINER ?= ?\S+ )?(?:FUNCTION|PROCEDURE))\b/i;
 
@@ -59,7 +63,7 @@ const DYNAMIC_SQL =
 function alterDropLabel(flat: string): string | null {
   let dropColumn = false;
   let otherDrop = false;
-  for (const m of flat.matchAll(ALTER_TABLE_HEAD)) {
+  for (const m of [...flat.matchAll(ALTER_TABLE_HEAD), ...flat.matchAll(ALTER_TABLE_HEAD_LOOSE)]) {
     const rest = flat.slice((m.index ?? 0) + m[0].length);
     const semi = rest.indexOf(';');
     for (const clause of splitTopLevel(semi === -1 ? rest : rest.slice(0, semi))) {

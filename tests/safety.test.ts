@@ -91,6 +91,11 @@ TABLE users;`;
     ['a quoted name with no space after it', 'ALTER TABLE `users`DROP email;'],
     ['a schema-qualified name with spaces', 'ALTER TABLE app . users DROP email;'],
     ['a quoted schema-qualified name', 'ALTER TABLE `app`.`users` DROP email;'],
+    ['a SQLite bracket-quoted name', 'ALTER TABLE [users] DROP email;'],
+    ['a SQLite single-quoted name', "ALTER TABLE 'users' DROP email;"],
+    ['a bracket-quoted schema and table', 'ALTER TABLE [dbo].[users] DROP email;'],
+    ['a three-part name', 'ALTER TABLE mydb.public.users DROP email;'],
+    ['a quoted three-part name', 'ALTER TABLE "mydb"."public"."users" DROP email;'],
   ])('reports DROP COLUMN without the COLUMN keyword after %s', (_name, sql) => {
     expect(checkSafety(sql)).toEqual([{ label: 'DROP COLUMN', line: 1 }]);
   });

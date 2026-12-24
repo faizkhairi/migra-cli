@@ -64,7 +64,7 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
-- `migra up` now asks for confirmation on `ALTER TABLE ... DROP <column>` (no `COLUMN` keyword) when the table name is quoted with no space around it (``ALTER TABLE`users` DROP email``) or schema-qualified with spaces around the dot (`app . users`). Before, those forms skipped the prompt.
+- `migra up` now asks for confirmation on `ALTER TABLE ... DROP <column>` (no `COLUMN` keyword) when the table name is quoted with no space around it (``ALTER TABLE`users` DROP email``) or schema-qualified with spaces around the dot (`app . users`). Before, those forms skipped the prompt. Every name form the earlier pattern caught (SQLite `[users]` and `'users'`, three-part names) still asks.
 
 ## 2.1.1
 
