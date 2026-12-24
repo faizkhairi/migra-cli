@@ -1,8 +1,8 @@
 # Linting MySQL migrations before they lock a table
 
-A schema change that takes milliseconds on a laptop can stop every write to a table in production. The SQL is the same in both places. What differs is the number of rows and the traffic waiting behind the statement.
+A schema change that takes milliseconds on a laptop can stop every write to a table in production. The SQL is identical; the rows and the waiting traffic are not.
 
-I wrote `migra lint`, part of [migra-cli](../README.md), to read a migration and say which statements are likely to hurt. It reads SQL only and never needs the live schema. This page covers what it checks, the one exemption that turned out to be harder than the rules, and what it cannot see. It links to the code as it goes.
+I wrote `migra lint`, part of [migra-cli](../README.md), to read a migration and say which statements are likely to hurt. It reads SQL only and never needs the live schema. This page covers its checks, one exemption that was harder than the rules, and its limits.
 
 ## Three ways to run one ALTER
 
@@ -58,7 +58,7 @@ Warnings:
 
 - `column-definition-change`: `MODIFY` or `CHANGE`, which may copy or rebuild depending on the current column.
 - `table-rebuild`: statements that rebuild the table while still allowing writes.
-- `destructive`: drops and truncates (an error with `--strict`).
+- `destructive`: dropped databases, tables, columns and partitions, and truncates, outside DOWN sections (an error with `--strict`).
 - `rename-table`: renaming a table that running code may still use.
 - `non-atomic-ddl`: several statements including DDL, which MySQL commits one by one.
 - `missing-down-section`: nothing to roll back with.
@@ -70,9 +70,9 @@ Info:
 - `non-idempotent`: an unguarded create among statements written to be safe to run again.
 - `no-algorithm-lock`: no algorithm or lock level named; where it can, the message says which to add.
 
-`MODIFY` is a warning rather than an error for an honest reason: a type change copies the table and a nullability change rebuilds it in place, and the SQL alone does not say which one you wrote.
+`MODIFY` is only a warning because the SQL alone does not say whether you changed the type (a copy) or the nullability (a rebuild).
 
-To accept a finding, put `-- migra-lint-disable-next-line <rule>: reason` on the line above the statement.
+To accept one, put `-- migra-lint-disable-next-line <rule>: reason` on the line above the statement.
 
 ## The new-table exemption
 
@@ -89,7 +89,7 @@ ALTER TABLE users_new ADD FULLTEXT INDEX ft_email (email);
 0 error(s), 0 warning(s), 0 info. Target MySQL 8.0.0.
 ```
 
-"Created in this file" sounds like a set of names. It is not, because the name can stop meaning the empty table. The common case is a swap:
+"Created in this file" sounds like a set of names, but a name can stop meaning the empty table. The common case is a swap:
 
 ```sql
 CREATE TABLE users_new (id INT PRIMARY KEY, email VARCHAR(255));
@@ -118,9 +118,11 @@ So the linter tracks more than creation:
 - **Drops and renames.** They end the exemption for the old name. A rename carries it to the new name, pair by pair in order, unless a table in use gave that name up.
 - **`EXCHANGE PARTITION`** moves rows between two tables, so both lose it.
 - **`USE`** changes what every unqualified name refers to, so all of those lose it.
-- **Schema-qualified names** are compared as written: creating `archive.users` says nothing about `users`. In the other direction, when a drop or rename is in doubt, a name with no schema matches any schema and the exemption is removed.
+- **Schema-qualified names** keep their schema: creating `archive.users` says nothing about `users`. In the other direction, when a drop or rename is in doubt, a name with no schema matches any schema and the exemption is removed.
 
-Doubtful cases all go one way. A lost exemption costs a finding you can suppress. A wrongly granted one hides a lock on a live table. `destructive` and `mysql-unsupported-if-exists` ignore the exemption entirely.
+Most doubtful cases are meant to go one way, because a lost exemption costs a finding you can suppress and a wrongly granted one hides a lock on a live table. `destructive` and `mysql-unsupported-if-exists` ignore the exemption entirely.
+
+Two cases still go the wrong way. If you rename or drop a live table and then `CREATE TABLE` under the same name, the new table is treated as unused, so a later lock on it is not reported. And names are compared ignoring case, so on a case-sensitive server creating `Users` also exempts `users`.
 
 ## What review found
 
@@ -168,16 +170,16 @@ jobs:
           category: migra-lint
 ```
 
-A directory argument is walked for `.sql` files, so a Prisma migrations folder works with no `migra.json`. Set `--mysql-version` to what you run. Without code scanning, drop the upload step and the SARIF flag, and the exit code still fails the job on errors.
+A Prisma migrations folder works with no `migra.json`. Set `--mysql-version` to what you run. Without code scanning, drop the upload step, `--format sarif` and the redirect, and the exit code still fails the job on errors.
 
 ## Limits
 
 This is a heuristic linter built on a small lexer ([`sql.ts`](../src/core/sql.ts)), not a SQL parser, and a clean run is not proof that a migration is safe.
 
-- It does not see your schema or your data. It cannot tell a ten row table from a very large one, or whether a `MODIFY` changes the type.
+- It does not see your schema or your data. It cannot tell a ten row table from a very large one.
 - Rows written by a trigger, a routine call or a prepared statement are not seen, so a new table can look emptier than it is.
 - SQL built at run time is invisible to the lint rules. `SET @s = 'ALTER TABLE users ADD FULLTEXT INDEX ft (email)'` followed by `PREPARE` and `EXECUTE` lints clean.
 - Some operations have no rule yet, including `ORDER BY`, `ADD PARTITION` and `DISCARD` or `IMPORT PARTITION`.
 - The rules cover MySQL only. With a PostgreSQL or SQLite client in `migra.json`, the command says so and checks nothing.
 
-Treat a finding as a question to answer before you merge. For a large or busy table, rehearse the statement on a copy of realistic size.
+For a large or busy table, rehearse the statement on a copy of realistic size.
