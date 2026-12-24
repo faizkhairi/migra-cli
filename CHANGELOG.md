@@ -58,7 +58,9 @@ All notable changes to this project are documented in this file.
   into a new table (`INSERT`, `REPLACE`, `LOAD DATA`, `LOAD XML`) ends the
   `unbounded-dml` exemption only. A schema-qualified name is not the same
   table as an unqualified one, `USE` ends the exemption for unqualified
-  names, and a drop or rename ends it for the old name.
+  names, and a drop or rename ends it for the old name. A new table renamed
+  onto the name of a table in use (`RENAME TABLE users TO u_old, u_new TO
+  users`) loses the exemption, because it is the live table from then on.
 - The linter splits statements the way `migra up` sends them, so a trigger
   or routine body (`BEGIN ... END`) is one statement instead of being linted
   piece by piece.

@@ -561,4 +561,12 @@ describe('new-table exemption: tables that are not new and empty', () => {
     const sql = 'CREATE TABLE a (id INT);\nINSERT INTO a VALUES (1);\nALTER TABLE a MODIFY id BIGINT;';
     expect(lintPlainSql(sql).map((f) => f.rule)).toEqual([]);
   });
+
+  it('ends the exemption for a new table swapped in under a live name', () => {
+    const sql =
+      'CREATE TABLE u_new (id INT);\nRENAME TABLE users TO u_old, u_new TO users;\nALTER TABLE users MODIFY id BIGINT;\nDELETE FROM users;';
+    const rules = lintPlainSql(sql).map((f) => [f.rule, f.line]);
+    expect(rules).toContainEqual(['unbounded-dml', 4]);
+    expect(rules.some(([rule, line]) => line === 3 && rule !== 'no-algorithm-lock')).toBe(true);
+  });
 });

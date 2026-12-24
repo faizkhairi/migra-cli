@@ -1044,13 +1044,16 @@ export function lintSql(
 
     // RENAME TABLE runs its pairs in order, so each one sees the names the
     // earlier ones left.
+    // A new table renamed onto a name that a table in use just gave up (the
+    // swap pattern) is live from then on, so it loses the exemption.
     const inUse: [string, string][] = [];
     for (const [from, to] of renames(stmt)) {
       const empty = ctx.created.get(from);
       if (empty === undefined) inUse.push([from, to]);
       forget(ctx.created, from);
       forget(ctx.created, to);
-      if (empty !== undefined) ctx.created.set(to, empty);
+      const swappedIn = inUse.some(([liveFrom]) => liveFrom === to);
+      if (empty !== undefined && !swappedIn) ctx.created.set(to, empty);
     }
     if (inUse.length > 0 && section !== 'down') {
       emit(
