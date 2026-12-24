@@ -18,6 +18,8 @@
  */
 
 import {
+  BEFORE_NAME,
+  QUALIFIED_NAME,
   maskSql,
   splitStatements,
   splitTopLevel,
@@ -44,7 +46,12 @@ export interface SafetyOptions {
 }
 
 const NON_COLUMN_DROP = /^DROP (?:INDEX|KEY|PRIMARY|FOREIGN|CONSTRAINT|CHECK|PARTITION|DEFAULT)\b/i;
-const ALTER_TABLE_HEAD = /\bALTER (?:ONLINE |IGNORE )?TABLE (?:IF EXISTS )?(?:ONLY )?\S+ ?/gi;
+// The same name grammar as the lint rules (sql.ts): quoted names need no space
+// around them, and a schema-qualified name may have spaces around the dot.
+const ALTER_TABLE_HEAD = new RegExp(
+  String.raw`\bALTER (?:ONLINE |IGNORE )?TABLE${BEFORE_NAME}(?:IF EXISTS${BEFORE_NAME})?(?:ONLY )?${QUALIFIED_NAME}\s*`,
+  'gi'
+);
 const DYNAMIC_SQL =
   /^(?:PREPARE|SET|EXECUTE|EXEC|DO|CREATE (?:OR REPLACE )?(?:DEFINER ?= ?\S+ )?(?:FUNCTION|PROCEDURE))\b/i;
 

@@ -86,6 +86,15 @@ TABLE users;`;
     expect(warnings[0].line).toBe(1);
   });
 
+  it.each([
+    ['a quoted name with no space before it', 'ALTER TABLE`users` DROP email;'],
+    ['a quoted name with no space after it', 'ALTER TABLE `users`DROP email;'],
+    ['a schema-qualified name with spaces', 'ALTER TABLE app . users DROP email;'],
+    ['a quoted schema-qualified name', 'ALTER TABLE `app`.`users` DROP email;'],
+  ])('reports DROP COLUMN without the COLUMN keyword after %s', (_name, sql) => {
+    expect(checkSafety(sql)).toEqual([{ label: 'DROP COLUMN', line: 1 }]);
+  });
+
   it('reports ALTER TABLE ... DROP COLUMN once, not twice', () => {
     const warnings = checkSafety('ALTER TABLE users DROP COLUMN email;');
     expect(warnings).toHaveLength(1);

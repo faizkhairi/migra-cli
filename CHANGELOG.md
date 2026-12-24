@@ -62,6 +62,10 @@ All notable changes to this project are documented in this file.
   `ALGORITHM=INPLACE, LOCK=NONE`, or `LOCK=NONE` when they mix) instead of
   a generic suggestion.
 
+### Fixed
+
+- `migra up` now asks for confirmation on `ALTER TABLE ... DROP <column>` (no `COLUMN` keyword) when the table name is quoted with no space around it (``ALTER TABLE`users` DROP email``) or schema-qualified with spaces around the dot (`app . users`). Before, those forms skipped the prompt.
+
 ## 2.1.1
 
 ### Changed
