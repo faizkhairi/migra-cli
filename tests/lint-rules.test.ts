@@ -477,8 +477,9 @@ describe('new-table exemption: schema-qualified names', () => {
     expect(dml('CREATE TABLE archive.users (id INT);\nRENAME TABLE users TO old_users;\nDELETE FROM old_users;')).toEqual([3]);
   });
 
-  it('matches a qualified name however it is quoted or cased', () => {
-    expect(dml('CREATE TABLE Archive.Users (id INT);\nRENAME TABLE `archive`.`users` TO old_users;\nDELETE FROM old_users;')).toEqual([]);
+  it('matches a qualified name however it is quoted, but not across case', () => {
+    expect(dml('CREATE TABLE Archive.Users (id INT);\nRENAME TABLE `Archive`.`Users` TO old_users;\nDELETE FROM old_users;')).toEqual([]);
+    expect(dml('CREATE TABLE Archive.Users (id INT);\nRENAME TABLE `archive`.`users` TO old_users;\nDELETE FROM old_users;')).not.toEqual([]);
   });
 });
 
@@ -596,5 +597,25 @@ describe('new-table exemption: tables that are not new and empty', () => {
     expect(exempt(`CREATE TABLE users (a INT);\nALTER TABLE live EXCHANGE PARTITION p0 WITH TABLE users;\n${tail('users')}`)).toBe(false);
     expect(exempt(`CREATE TABLE users (a INT) PARTITION BY HASH(a) PARTITIONS 2;\nALTER TABLE users EXCHANGE PARTITION p0 WITH TABLE live;\n${tail('users')}`)).toBe(false);
     expect(exempt(`CREATE TABLE users (a INT) ENGINE=MERGE;\nALTER TABLE users UNION=(live);\n${tail('users')}`)).toBe(false);
+  });
+
+  const lockFlagged = (sql: string) =>
+    lintPlainSql(`${sql}\nALTER TABLE users ADD INDEX i(a), ALGORITHM=COPY;`).some((f) => f.rule === 'explicit-blocking-ddl');
+
+  it('ends the lock exemption when a table recreated under a live name gets rows', () => {
+    expect(lockFlagged('DROP TABLE users;\nCREATE TABLE users (a INT);\nINSERT INTO users SELECT * FROM backup;')).toBe(true);
+    expect(lockFlagged('RENAME TABLE users TO u_old;\nCREATE TABLE users (a INT);\nINSERT INTO users SELECT * FROM u_old;')).toBe(true);
+  });
+
+  it('keeps the lock exemption on a recreated table while it is empty, and on a filled table nothing used', () => {
+    expect(lockFlagged('DROP TABLE users;\nCREATE TABLE users (a INT);')).toBe(false);
+    expect(lockFlagged('CREATE TABLE users (a INT);\nINSERT INTO users VALUES (1);')).toBe(false);
+  });
+
+  it('grants the exemption by exact case, since table names are case sensitive on Linux', () => {
+    expect(lockFlagged('CREATE TABLE Users (a INT);')).toBe(true);
+    expect(lockFlagged('CREATE TABLE users (a INT);')).toBe(false);
+    // Dropping or renaming ends it whatever the case, which only loses exemptions.
+    expect(lockFlagged('CREATE TABLE users (a INT);\nDROP TABLE USERS;')).toBe(true);
   });
 });

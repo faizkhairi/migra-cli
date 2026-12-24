@@ -377,8 +377,8 @@ function holdsRemoteRows(stmt: SqlStatement): boolean {
 }
 
 /**
- * The key a table name is compared by: its dotted parts without quotes, in
- * lower case (MySQL on Windows and macOS folds case). A part that holds a
+ * The key a table name is compared by: its dotted parts without quotes, case
+ * kept (table names are case sensitive on Linux; see mayBeSame). A part that holds a
  * space, a dot or other punctuation stays in backticks, so `a.b` as one name
  * is not the table b in schema a. `at` is the name's place in the statement.
  */
@@ -386,7 +386,7 @@ function nameKey(stmt: SqlStatement, [start, end]: [number, number]): string {
   const parts = [...stmt.code.slice(start, end).matchAll(new RegExp(IDENTIFIER, 'g'))].map((m) => {
     const raw = stmt.text.slice(start + m.index, start + m.index + m[0].length);
     const quote = raw[0] === '`' || raw[0] === '"' ? raw[0] : '';
-    const value = (quote ? raw.slice(1, -1).split(quote + quote).join(quote) : raw).toLowerCase();
+    const value = (quote ? raw.slice(1, -1).split(quote + quote).join(quote) : raw);
     return /^[\w$\u0080-\uFFFF]+$/.test(value) ? value : `\`${value.replace(/`/g, '``')}\``;
   });
   return parts.join('.');
@@ -404,9 +404,15 @@ const LAST_PART = /(?:`(?:[^`]|``)*`|[^.`]+)$/;
 const tableOf = (key: string) => LAST_PART.exec(key)?.[0] ?? key;
 const qualified = (key: string) => tableOf(key) !== key;
 
-/** Whether two names may be one table: a name with no schema matches any schema. */
+/**
+ * Whether two names may be one table: a name with no schema matches any
+ * schema, and case is ignored (MySQL on Windows and macOS folds it). Used
+ * where a match only takes an exemption away.
+ */
 function mayBeSame(a: string, b: string): boolean {
-  return a === b || ((!qualified(a) || !qualified(b)) && tableOf(a) === tableOf(b));
+  const x = a.toLowerCase();
+  const y = b.toLowerCase();
+  return x === y || ((!qualified(x) || !qualified(y)) && tableOf(x) === tableOf(y));
 }
 
 /** The table list of a DROP TABLE statement (matched by DROP_TABLE), normalized. */
@@ -1027,11 +1033,11 @@ export function lintSql(
 
     const drop = DROP_TABLE.exec(stmt.code);
     const dropped = droppedTables(stmt, drop);
-    if (drop?.[1]) for (const name of dropped) guarded.add(name);
+    if (drop?.[1]) for (const name of dropped) guarded.add(name.toLowerCase());
     const create = CREATE_TABLE_NAME.exec(stmt.code);
     const createdName = create ? nameIn(stmt, CREATE_TABLE_NAME, 3) : null;
     if (rerunnable) {
-      if (create && !create[1] && !create[2] && createdName !== null && !guarded.has(createdName)) {
+      if (create && !create[1] && !create[2] && createdName !== null && !guarded.has(createdName.toLowerCase())) {
         emit(
           'non-idempotent',
           stmt.line,
@@ -1101,7 +1107,13 @@ export function lintSql(
     }
     const written = nameIn(stmt, ROW_WRITE, 1);
     if (written !== null) {
-      for (const name of ctx.created.keys()) if (mayBeSame(name, written)) ctx.created.set(name, false);
+      // A table under a name a live table gave up takes traffic: once it holds
+      // rows it is live. Any other new table only stops being empty.
+      for (const name of [...ctx.created.keys()]) {
+        if (!mayBeSame(name, written)) continue;
+        if ([...ctx.vacated].some((gone) => mayBeSame(gone, name))) ctx.created.delete(name);
+        else ctx.created.set(name, false);
+      }
     }
     for (const name of dropped) {
       if (!ctx.created.has(name)) ctx.vacated.add(name);
