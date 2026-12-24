@@ -17,9 +17,11 @@
 
 import { parseMigration } from './parser.js';
 import {
+  BEFORE_NAME,
+  QUALIFIED_NAME,
   alterTableClauses,
   executableStatements,
-  maskSql,
+  lineCommentStarts,
   splitTopLevel,
   squash,
   type ScanOptions,
@@ -190,6 +192,11 @@ export const RULES: Record<string, { severity: Severity; summary: string; hint: 
     summary: 'DROP TABLE, DROP DATABASE, TRUNCATE, or DROP COLUMN / PARTITION in ALTER TABLE: the data is gone and a rollback cannot bring it back',
     hint: 'Back the data up or rename instead of dropping; once the drop is intended, add `-- migra-lint-disable-next-line destructive` above the statement.',
   },
+  'rename-table': {
+    severity: 'warning',
+    summary: 'RENAME TABLE or ALTER TABLE ... RENAME: running application code that uses the old name fails',
+    hint: 'Deploy code that works with both names first, or leave a view under the old name; once intended, add `-- migra-lint-disable-next-line rename-table` above the statement.',
+  },
   'unbounded-dml': {
     severity: 'error',
     summary: 'UPDATE or DELETE with no WHERE clause changes every row of the table',
@@ -207,6 +214,11 @@ export const RULES: Record<string, { severity: Severity; summary: string; hint: 
     severity: 'info',
     summary: 'No ALGORITHM= or LOCK= clause: the server silently falls back to a slower algorithm',
     hint: 'Add the clause the message names (ALGORITHM=INSTANT, or ALGORITHM=INPLACE, LOCK=NONE), so MySQL fails instead of blocking writes.',
+  },
+  'unknown-suppression': {
+    severity: 'warning',
+    summary: 'A `migra-lint-disable-next-line` comment names a rule that does not exist',
+    hint: 'Use rule ids from the README, separated by commas or spaces, and put a reason after a colon.',
   },
 };
 
@@ -298,11 +310,13 @@ interface Ctx {
   created: Set<string>;
 }
 
-// A table or index name in masked code: plain, or quoted (its content is
-// masked to `_`), optionally qualified by a schema. The raw name is sliced
-// from the statement's text at the same offsets.
-const NAME = String.raw`((?:\x60[^\x60]*\x60|"[^"]*"|[\w$]+)(?:\s*\.\s*(?:\x60[^\x60]*\x60|"[^"]*"|[\w$]+))?)`;
-const ALTER_NAME = new RegExp(String.raw`^\s*ALTER\s+(?:ONLINE\s+|IGNORE\s+)?TABLE\s+(?:IF\s+EXISTS\s+)?` + NAME, 'id');
+// A captured table or index name. The raw name is sliced from the statement's
+// text at the same offsets as in the masked code.
+const NAME = `(${QUALIFIED_NAME})`;
+const ALTER_NAME = new RegExp(
+  String.raw`^\s*ALTER\s+(?:ONLINE\s+|IGNORE\s+)?TABLE${BEFORE_NAME}(?:IF\s+EXISTS${BEFORE_NAME})?` + NAME,
+  'id'
+);
 const CREATE_TABLE_NAME = new RegExp(
   String.raw`^\s*CREATE\s+(TEMPORARY\s+)?TABLE\s+(IF\s+NOT\s+EXISTS\s+)?` + NAME,
   'id'
@@ -319,7 +333,16 @@ const DELETE_NAME = new RegExp(
   String.raw`^\s*DELETE\s+(?:LOW_PRIORITY\s+)?(?:QUICK\s+)?(?:IGNORE\s+)?FROM\s+` + NAME,
   'id'
 );
-const DROP_TABLE_IF_EXISTS = /^\s*DROP\s+(?:TEMPORARY\s+)?TABLES?\s+IF\s+EXISTS\s+/i;
+const DROP_TABLE = /^\s*DROP\s+(?:TEMPORARY\s+)?TABLES?(?![\w$])\s*(IF\s+EXISTS(?![\w$])\s*)?/i;
+const RENAME_TABLE = /^\s*RENAME\s+TABLES?(?![\w$])/i;
+const RENAME_PAIR = new RegExp(String.raw`${NAME}(?:\s+|(?<=[\x60"]))TO${BEFORE_NAME}${NAME}`, 'gid');
+// The table rename clause of ALTER TABLE, not RENAME COLUMN, INDEX or KEY.
+const ALTER_RENAME = new RegExp(
+  String.raw`\bRENAME(?!\s+(?:COLUMN|INDEX|KEY)\b)(?:\s*=\s*|\s+(?:TO|AS)${BEFORE_NAME}|${BEFORE_NAME})` + NAME,
+  'id'
+);
+// A CREATE TABLE that copies rows in: ... SELECT, AS TABLE t, AS VALUES ROW(...).
+const CREATE_WITH_ROWS = /\bSELECT\b|\bAS\s*\(?\s*(?:TABLE|VALUES)\b/i;
 
 /** Compare names without quotes, spaces or case (MySQL on Windows and macOS folds case). */
 function normalizeName(raw: string): string {
@@ -333,9 +356,8 @@ function nameIn(stmt: SqlStatement, re: RegExp, group: number): string | null {
   return at ? normalizeName(stmt.text.slice(at[0], at[1])) : null;
 }
 
-/** The table list of a DROP TABLE IF EXISTS statement, normalized. */
-function droppedTables(stmt: SqlStatement): string[] {
-  const m = DROP_TABLE_IF_EXISTS.exec(stmt.code);
+/** The table list of a DROP TABLE statement (matched by DROP_TABLE), normalized. */
+function droppedTables(stmt: SqlStatement, m: RegExpExecArray | null): string[] {
   if (!m) return [];
   const names: string[] = [];
   let start = m[0].length;
@@ -347,6 +369,36 @@ function droppedTables(stmt: SqlStatement): string[] {
     }
   }
   return names;
+}
+
+/** The [old, new] name pairs a RENAME TABLE or ALTER TABLE ... RENAME statement renames. */
+function renames(stmt: SqlStatement): [string, string][] {
+  const name = (at: [number, number]) => normalizeName(stmt.text.slice(at[0], at[1]));
+  const header = RENAME_TABLE.exec(stmt.code);
+  if (header) {
+    // Blank `RENAME TABLE` so it cannot read as part of the first pair.
+    const rest = ' '.repeat(header[0].length) + stmt.code.slice(header[0].length);
+    return [...rest.matchAll(RENAME_PAIR)].map((m) => [name(m.indices![1]), name(m.indices![2])]);
+  }
+  const from = nameIn(stmt, ALTER_NAME, 1);
+  const to = nameIn(stmt, ALTER_RENAME, 1);
+  return from !== null && to !== null ? [[from, to]] : [];
+}
+
+/**
+ * Remove a dropped or renamed table from the new ones, and say whether it was
+ * one. A name with no schema matches any schema, so a doubtful case loses the
+ * exemption.
+ */
+function forget(created: Set<string>, name: string): boolean {
+  const table = (n: string) => n.slice(n.lastIndexOf('.') + 1);
+  let found = false;
+  for (const other of created) {
+    if (other === name || ((!other.includes('.') || !name.includes('.')) && table(other) === table(name))) {
+      found = created.delete(other);
+    }
+  }
+  return found;
 }
 
 /** Masked code with everything inside parentheses blanked, squashed. */
@@ -917,7 +969,9 @@ export function lintSql(
     lintDestructive(stmt, flat, ctx, emit);
     lintUnboundedDml(stmt, ctx, emit);
 
-    for (const name of droppedTables(stmt)) guarded.add(name);
+    const drop = DROP_TABLE.exec(stmt.code);
+    const dropped = droppedTables(stmt, drop);
+    if (drop?.[1]) for (const name of dropped) guarded.add(name);
     const create = CREATE_TABLE_NAME.exec(stmt.code);
     const createdName = create ? nameIn(stmt, CREATE_TABLE_NAME, 3) : null;
     if (rerunnable) {
@@ -943,9 +997,28 @@ export function lintSql(
       lintCreateIndex(stmt, flat, ctx, emit);
     }
 
+    const renamed = renames(stmt);
+    const inUse = renamed.filter(([from]) => !ctx.created.has(from));
+    if (inUse.length > 0 && section !== 'down') {
+      emit(
+        'rename-table',
+        stmt.line,
+        `Renaming ${inUse.map(([from, to]) => `${from} to ${to}`).join(', ')}: application code that still uses the old name fails as soon as this runs.`
+      );
+    }
+
     // Recorded after the statement is linted. IF NOT EXISTS may find an
-    // existing table that is in use, so only a plain CREATE TABLE counts.
-    if (create && !create[2] && createdName !== null) ctx.created.add(createdName);
+    // existing table that is in use, and CREATE TABLE ... SELECT is not
+    // empty, so only a plain CREATE TABLE counts.
+    if (create && !create[2] && createdName !== null && !CREATE_WITH_ROWS.test(stmt.code)) {
+      ctx.created.add(createdName);
+    }
+    for (const name of dropped) forget(ctx.created, name);
+    for (const [from, to] of renamed) {
+      const fresh = forget(ctx.created, from);
+      forget(ctx.created, to);
+      if (fresh) ctx.created.add(to);
+    }
   }
 
   // migra runs a migration file in one transaction; a plain .sql file is run
@@ -963,33 +1036,48 @@ export function lintSql(
   return findings.sort((a, b) => a.line - b.line);
 }
 
-const DIRECTIVE =
-  /--[ \t]*migra-lint-disable-next-line(?![\w-])[ \t]*([a-z0-9-]+(?:[ \t]*,[ \t]*[a-z0-9-]+)*)?/gi;
+const DIRECTIVE = /--[ \t]*migra-lint-disable-next-line(?![\w-])([^\r\n:]*)/gi;
 
 /**
- * `-- migra-lint-disable-next-line rule[, rule]` comments: the rules each one
- * turns off, keyed by the line after it. Text that only looks like the
- * directive (inside a string, or `--` with no space after it, which MySQL
- * does not read as a comment) is ignored, using the scanner's masked code.
+ * Apply `-- migra-lint-disable-next-line rule[, rule][: reason]` comments:
+ * each turns the named rules off on the line after it, and a word that is no
+ * rule id is reported. Only a real line comment counts, not the same text in
+ * a string or a block comment, or `--` with no space after it.
  */
-function suppressions(content: string, section: Section): Map<number, Set<string>> {
-  const masked = maskSql(content, 'mysql', scanFor(section));
+function suppress(
+  content: string,
+  section: Section,
+  findings: LintFinding[],
+  ignore: string[] = [],
+  sectionAt: (line: number) => Section = () => section
+): LintFinding[] {
+  const comments = lineCommentStarts(content, 'mysql', scanFor(section));
   const byLine = new Map<number, Set<string>>();
+  const all = [...findings];
   for (const m of content.matchAll(DIRECTIVE)) {
-    if (masked[m.index] !== ' ' || !m[1]) continue;
+    if (!comments.has(m.index)) continue;
     let line = 1;
     for (let i = 0; i < m.index; i++) if (content[i] === '\n') line++;
     const set = byLine.get(line + 1) ?? new Set<string>();
-    for (const rule of m[1].split(',')) set.add(rule.trim().toLowerCase());
+    const unknown: string[] = [];
+    for (const word of m[1].split(/[\s,]+/).filter(Boolean)) {
+      const rule = word.toLowerCase();
+      if (Object.prototype.hasOwnProperty.call(RULES, rule)) set.add(rule);
+      else unknown.push(word);
+    }
     byLine.set(line + 1, set);
+    if (unknown.length > 0 && !ignore.includes('unknown-suppression')) {
+      all.push({
+        rule: 'unknown-suppression',
+        severity: RULES['unknown-suppression'].severity,
+        section: sectionAt(line),
+        line,
+        message: `No such rule: ${unknown.join(', ')}. Nothing is turned off for it.`,
+        hint: RULES['unknown-suppression'].hint,
+      });
+    }
   }
-  return byLine;
-}
-
-function suppress(content: string, section: Section, findings: LintFinding[]): LintFinding[] {
-  const byLine = suppressions(content, section);
-  if (byLine.size === 0) return findings;
-  return findings.filter((f) => !byLine.get(f.line)?.has(f.rule));
+  return all.filter((f) => !byLine.get(f.line)?.has(f.rule)).sort((a, b) => a.line - b.line);
 }
 
 /**
@@ -998,7 +1086,7 @@ function suppress(content: string, section: Section, findings: LintFinding[]): L
  */
 export function lintPlainSql(content: string, opts: LintOptions = {}): LintFinding[] {
   const sql = content.replace(/^\uFEFF/, '');
-  return suppress(sql, 'file', lintSql(sql, 'file', 0, opts));
+  return suppress(sql, 'file', lintSql(sql, 'file', 0, opts), opts.ignore);
 }
 
 /** Lint both sections of a migration file's content. */
@@ -1052,5 +1140,8 @@ export function lintMigration(content: string, opts: LintOptions = {}): LintFind
       findings.push(...lintSql(s.sql, s.section, s.line - 1, opts));
     }
   }
-  return suppress(content, 'up', findings);
+  const { upMarkerLine, downMarkerLine } = parsed;
+  return suppress(content, 'up', findings, opts.ignore, (line) =>
+    downMarkerLine > upMarkerLine && line >= downMarkerLine ? 'down' : 'up'
+  );
 }

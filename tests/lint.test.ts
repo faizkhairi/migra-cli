@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { lintSql, lintMigration, parseMysqlVersion, RULES } from '../src/core/lint.js';
+import { lintSql, lintPlainSql, lintMigration, parseMysqlVersion, RULES } from '../src/core/lint.js';
 
 const rules = (sql: string, mysqlVersion = '8.0.35', ignore?: string[]) =>
   lintSql(sql, 'up', 0, { mysqlVersion, ignore }).map((f) => f.rule);
@@ -280,6 +280,8 @@ CREATE TABLE z (id INT);`;
       ...lintMigration('-- UP\n-- not written yet\n-- DOWN\nSELECT 1;').map((f) => f.rule),
       ...lintSql('DROP TABLE a;\nDELETE FROM b;\nALTER TABLE c ADD SPATIAL INDEX (g), ADD s INT AS (1) STORED, PARTITION BY HASH(id)', 'up', 0).map((f) => f.rule),
       ...lintSql('CREATE TABLE IF NOT EXISTS a (id INT);\nCREATE TABLE b (id INT);', 'up', 0).map((f) => f.rule),
+      ...lintSql('RENAME TABLE a TO b', 'up', 0).map((f) => f.rule),
+      ...lintPlainSql('-- migra-lint-disable-next-line no-such-rule\nSELECT 1;').map((f) => f.rule),
     ]);
     expect([...ids].sort()).toEqual(Object.keys(RULES).sort());
   });

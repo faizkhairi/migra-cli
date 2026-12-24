@@ -316,7 +316,7 @@ UPDATE users SET active = 1;`;
   });
 
   it('takes a comma-separated list and a reason after it', () => {
-    const sql = `-- migra-lint-disable-next-line destructive, no-algorithm-lock archived in ticket 12
+    const sql = `-- migra-lint-disable-next-line destructive, no-algorithm-lock: archived in ticket 12
 ALTER TABLE t DROP COLUMN legacy;`;
     expect(summary(lintPlainSql(sql, { mysqlVersion: V }))).toEqual([]);
   });
@@ -361,5 +361,88 @@ describe('rule metadata', () => {
   it('findings carry the fix hint of their rule', () => {
     const f = lintSql('DELETE FROM t', 'file', 0);
     expect(f[0].hint).toBe(RULES['unbounded-dml'].hint);
+  });
+});
+
+describe('new-table exemption', () => {
+  const dml = (sql: string) => plain(sql).filter((f) => f[0] === 'unbounded-dml').map((f) => f[1]);
+
+  it('is not granted to an old table whose non-ASCII name starts like a new one', () => {
+    expect(dml('CREATE TABLE caf (id INT);\nDELETE FROM café;')).toEqual([2]);
+    expect(dml('CREATE TABLE café (id INT);\nDELETE FROM café;')).toEqual([]);
+  });
+
+  it.each([
+    'DROP TABLE a',
+    'DROP TABLE IF EXISTS x, a',
+    'RENAME TABLE a TO b',
+    'ALTER TABLE a RENAME TO b',
+    'ALTER TABLE a RENAME AS `b`',
+    'ALTER TABLE a RENAME b',
+  ])('ends for the old name after %s', (stmt) => {
+    expect(dml(`CREATE TABLE a (id INT);\n${stmt};\nDELETE FROM a;`)).toEqual([3]);
+  });
+
+  it('follows a rename only from a new table', () => {
+    expect(dml('CREATE TABLE a (id INT);\nRENAME TABLE a TO b;\nDELETE FROM b;')).toEqual([]);
+    expect(dml('CREATE TABLE a (id INT);\nALTER TABLE a RENAME TO b;\nDELETE FROM b;')).toEqual([]);
+    expect(dml('CREATE TABLE b (id INT);\nRENAME TABLE users TO b;\nDELETE FROM b;')).toEqual([3]);
+  });
+
+  it.each([
+    'CREATE TABLE a AS SELECT * FROM users',
+    'CREATE TABLE a SELECT * FROM users',
+    'CREATE TABLE a (id INT) AS (SELECT id FROM users)',
+    'CREATE TABLE a AS TABLE users',
+  ])('is not granted to %s', (stmt) => {
+    expect(dml(`${stmt};\nDELETE FROM a;`)).toEqual([2]);
+  });
+});
+
+describe('ALTER TABLE target', () => {
+  it.each([
+    'ALTER TABLE db . users DROP COLUMN c',
+    'ALTER TABLE `users`DROP COLUMN c',
+    'ALTER TABLE`users` DROP COLUMN c',
+    'ALTER TABLE `db`.`users`DROP c',
+  ])('finds DROP COLUMN in %s', (sql) => {
+    expect(plain(`${sql};`)).toContainEqual(['destructive', 1, 'warning']);
+  });
+});
+
+describe('rename-table', () => {
+  const renames = (sql: string) => plain(sql).filter((f) => f[0] === 'rename-table');
+
+  it('warns for RENAME TABLE and ALTER TABLE ... RENAME', () => {
+    expect(renames('RENAME TABLE users TO people;')).toEqual([['rename-table', 1, 'warning']]);
+    expect(renames('ALTER TABLE users RENAME TO people;')).toEqual([['rename-table', 1, 'warning']]);
+  });
+
+  it('is quiet for a new table, a column or index rename, and a DOWN section', () => {
+    expect(renames('CREATE TABLE a (id INT);\nRENAME TABLE a TO b;')).toEqual([]);
+    expect(renames('ALTER TABLE t RENAME COLUMN a TO b;\nALTER TABLE t RENAME INDEX i TO j;')).toEqual([]);
+    const f = lintMigration('-- UP\nSELECT 1;\n-- DOWN\nRENAME TABLE b TO a;', { mysqlVersion: V });
+    expect(f.filter((x) => x.rule === 'rename-table')).toEqual([]);
+  });
+});
+
+describe('suppression parsing', () => {
+  it('ignores a directive inside a block comment', () => {
+    expect(plain('/*\n-- migra-lint-disable-next-line unbounded-dml */\nUPDATE users SET a = 1;')).toEqual([
+      ['unbounded-dml', 3, 'error'],
+    ]);
+  });
+
+  it('takes ids separated by spaces as well as commas', () => {
+    const sql = '-- migra-lint-disable-next-line destructive no-algorithm-lock\nALTER TABLE t DROP COLUMN c;';
+    expect(summary(lintPlainSql(sql, { mysqlVersion: V }))).toEqual([]);
+  });
+
+  it('reports an unknown rule id', () => {
+    const sql = '-- migra-lint-disable-next-line unbounded-dlm\nUPDATE users SET a = 1;';
+    expect(plain(sql)).toEqual([
+      ['unknown-suppression', 1, 'warning'],
+      ['unbounded-dml', 2, 'error'],
+    ]);
   });
 });

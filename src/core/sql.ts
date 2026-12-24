@@ -144,6 +144,8 @@ interface Scan {
   // just after the marker that closes one.
   execOpens: number[];
   execCloses: number[];
+  /** Offsets where a line comment starts. */
+  lineComments: Set<number>;
 }
 
 export interface ScanOptions {
@@ -189,6 +191,7 @@ function scan(sql: string, dialect: SqlDialect, opts: ScanOptions = {}): Scan {
   let open = false;
   const execOpens: number[] = [];
   const execCloses: number[] = [];
+  const lineComments = new Set<number>();
 
   const blank = (ch: string) => (ch === '\n' || ch === '\r' ? ch : ' ');
   const fill = (ch: string) => (ch === '\n' || ch === '\r' ? ch : '_');
@@ -237,6 +240,7 @@ function scan(sql: string, dialect: SqlDialect, opts: ScanOptions = {}): Scan {
       next === '-' &&
       (!r.dashNeedsSpace || i + 2 >= n || /\s/.test(sql[i + 2]));
     if (dash || (ch === '#' && r.hashComments)) {
+      lineComments.add(i);
       while (i < n && sql[i] !== '\n') {
         out.push(blank(sql[i]));
         i++;
@@ -349,12 +353,17 @@ function scan(sql: string, dialect: SqlDialect, opts: ScanOptions = {}): Scan {
     i++;
   }
 
-  return { masked: out.join(''), ends, resumes, hardEnds, open, execOpens, execCloses };
+  return { masked: out.join(''), ends, resumes, hardEnds, open, execOpens, execCloses, lineComments };
 }
 
 /** Blank comments and quoted content, keeping length and line breaks. */
 export function maskSql(sql: string, dialect: SqlDialect = 'generic', opts: ScanOptions = {}): string {
   return scan(sql, dialect, opts).masked;
+}
+
+/** Where each `--` or `#` line comment starts (none inside a string or block comment). */
+export function lineCommentStarts(sql: string, dialect: SqlDialect = 'generic', opts: ScanOptions = {}): Set<number> {
+  return scan(sql, dialect, opts).lineComments;
 }
 
 /** Split a script into statements, each with the line it starts on. */
@@ -529,13 +538,26 @@ export function squash(code: string): string {
   return code.replace(/\s+/g, ' ').trim();
 }
 
+// A table or index name in masked code: quoted (its content is masked to
+// `_`, a doubled quote to `__`) or unquoted, which MySQL lets hold any of
+// U+0080..U+FFFF, optionally qualified by a schema.
+const IDENTIFIER = String.raw`(?:\x60[^\x60]*\x60|"[^"]*"|[\w$\u0080-\uFFFF]+)`;
+export const QUALIFIED_NAME = String.raw`${IDENTIFIER}(?:\s*\.\s*${IDENTIFIER})?`;
+// Between a keyword and a name: spaces, or nothing before a quoted name.
+export const BEFORE_NAME = String.raw`(?:\s+|(?=[\x60"]))`;
+
+const ALTER_HEAD = new RegExp(
+  String.raw`^ALTER (?:ONLINE |IGNORE )?TABLE${BEFORE_NAME}(?:IF EXISTS${BEFORE_NAME})?(?:ONLY )?${QUALIFIED_NAME}\s*`,
+  'i'
+);
+
 /**
  * Parse an `ALTER TABLE` statement into its clause list. Returns null when
  * the statement is not an ALTER TABLE. Expects masked code.
  */
 export function alterTableClauses(code: string): string[] | null {
   const flat = squash(code);
-  const m = /^ALTER (?:ONLINE |IGNORE )?TABLE (?:IF EXISTS )?(?:ONLY )?\S+\s*/i.exec(flat);
+  const m = ALTER_HEAD.exec(flat);
   if (!m) return null;
   return splitTopLevel(flat.slice(m[0].length));
 }
