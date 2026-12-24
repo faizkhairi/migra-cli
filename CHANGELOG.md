@@ -2,6 +2,19 @@
 
 All notable changes to this project are documented in this file.
 
+## Unreleased
+
+### Fixed
+
+- `migra lint` grants and carries the new-table exemption only for a name in
+  the same case (`CREATE TABLE Users` no longer exempts `users`, which is a
+  different table on Linux). A drop, rename or row write still matches any
+  case, so it can only take an exemption away.
+- A table created under a name that a table in use gave up (`DROP TABLE
+  users; CREATE TABLE users ...`) keeps the exemption while it is empty, and
+  loses it once rows are written into it, because it then takes the live
+  table's traffic with the live table's data.
+
 ## 2.2.0
 
 ### Added
