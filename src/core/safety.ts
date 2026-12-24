@@ -44,7 +44,20 @@ export interface SafetyOptions {
 }
 
 const NON_COLUMN_DROP = /^DROP (?:INDEX|KEY|PRIMARY|FOREIGN|CONSTRAINT|CHECK|PARTITION|DEFAULT)\b/i;
-const ALTER_TABLE_HEAD = /\bALTER (?:ONLINE |IGNORE )?TABLE (?:IF EXISTS )?(?:ONLY )?\S+ ?/gi;
+// Wider than the lint rules' name grammar (sql.ts), because missing a prompt is
+// worse here: [bracketed] and 'single-quoted' names, up to three dotted parts
+// and PostgreSQL's `name *`. Quoted names need no space around them.
+const NAME_PART = String.raw`(?:\x60[^\x60]*\x60|"[^"]*"|'[^']*'|\[(?:[^\]]|\]\])*\]|[\w$\u0080-\uFFFF]+)`;
+const TABLE_NAME = String.raw`${NAME_PART}(?:\s*\.\s*${NAME_PART}){0,2}(?:\s*\*)?`;
+const GAP = String.raw`(?:\s+|(?=[\x60"'\[]))`;
+const ALTER_TABLE_HEAD = new RegExp(
+  String.raw`\bALTER (?:(?:ONLINE|OFFLINE|IGNORE) )*TABLE${GAP}(?:IF EXISTS${GAP})?(?:ONLY${GAP})?${TABLE_NAME}\s*`,
+  'gi'
+);
+// The pattern before the shared grammar: any non-space token as the name. It
+// also covers names the grammar does not know ([users], 'users', a.b.c), so a
+// statement either pattern reads as a DROP still asks for confirmation.
+const ALTER_TABLE_HEAD_LOOSE = /\bALTER (?:(?:ONLINE|OFFLINE|IGNORE) )*TABLE (?:IF EXISTS )?(?:ONLY )?\S+ ?/gi;
 const DYNAMIC_SQL =
   /^(?:PREPARE|SET|EXECUTE|EXEC|DO|CREATE (?:OR REPLACE )?(?:DEFINER ?= ?\S+ )?(?:FUNCTION|PROCEDURE))\b/i;
 
@@ -52,8 +65,9 @@ const DYNAMIC_SQL =
 function alterDropLabel(flat: string): string | null {
   let dropColumn = false;
   let otherDrop = false;
-  for (const m of flat.matchAll(ALTER_TABLE_HEAD)) {
-    const rest = flat.slice((m.index ?? 0) + m[0].length);
+  for (const m of [...flat.matchAll(ALTER_TABLE_HEAD), ...flat.matchAll(ALTER_TABLE_HEAD_LOOSE)]) {
+    // MariaDB's lock wait (WAIT n, NOWAIT) sits between the name and the clauses.
+    const rest = flat.slice((m.index ?? 0) + m[0].length).replace(/^(?:WAIT \d+|NOWAIT) ?/i, '');
     const semi = rest.indexOf(';');
     for (const clause of splitTopLevel(semi === -1 ? rest : rest.slice(0, semi))) {
       if (!/^DROP\b/i.test(clause)) continue;

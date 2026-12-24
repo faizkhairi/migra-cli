@@ -17,8 +17,10 @@
  *   ($$...$$ and $tag$...$tag$). A dollar-quoted body is NOT masked: it is
  *   kept as code (a DO block runs it); only its semicolons do not split.
  *
- * Not supported: the mysql client's `DELIMITER` command. A script that uses
- * it to define procedures or triggers is split on the inner semicolons.
+ * The mysql client's `DELIMITER` command is honoured only when a caller asks
+ * for it (`delimiterCommand`, used by `migra lint` for plain .sql files). By
+ * default a script that uses it is split on the inner semicolons, which is
+ * what the server would receive from `migra up`.
  */
 
 export type SqlDialect = 'mysql' | 'postgres' | 'sqlite' | 'generic';
@@ -106,17 +108,44 @@ export function dialectForClient(client: unknown): SqlDialect {
 
 const IDENT_CHAR = /[A-Za-z0-9_$]/;
 const DOLLAR_TAG = /\$([A-Za-z_][A-Za-z0-9_]*)?\$/y;
+// The mysql client's DELIMITER command: the word, then the rest of its line.
+const DELIMITER_LINE = /DELIMITER[ \t]+([^\r\n]*)/iy;
+
+/**
+ * The new delimiter from the text after `DELIMITER`, read the way the mysql
+ * client reads its first argument: a quoted string without its quotes (to
+ * the end of the line if the quote is not closed), or a run of non-space
+ * characters. The rest of the line is ignored. The client refuses an empty
+ * argument or one with a backslash and keeps the delimiter it had: null.
+ */
+function delimiterArg(rest: string): string | null {
+  const q = rest[0];
+  let arg: string;
+  if (q === "'" || q === '"' || q === '`') {
+    const close = rest.indexOf(q, 1);
+    arg = close < 0 ? rest.slice(1).trimEnd() : rest.slice(1, close);
+  } else {
+    arg = /^\S*/.exec(rest)![0];
+  }
+  return arg === '' || arg.includes('\\') ? null : arg;
+}
 
 interface Scan {
   masked: string;
-  /** Offsets of semicolons that end a statement. */
+  /** Offsets of the delimiters that end a statement. */
   ends: number[];
+  /** Offset just after each of those delimiters, where the next statement starts. */
+  resumes: number[];
+  /** Offsets in `ends` made by a custom DELIMITER: no block may span them. */
+  hardEnds: Set<number>;
   /** The input ended inside a quoted string or a block comment. */
   open: boolean;
   // Offsets where an executable comment's opening marker starts, and offsets
   // just after the marker that closes one.
   execOpens: number[];
   execCloses: number[];
+  /** Offsets where a line comment starts. */
+  lineComments: Set<number>;
 }
 
 export interface ScanOptions {
@@ -125,6 +154,14 @@ export interface ScanOptions {
    * with the NO_BACKSLASH_ESCAPES SQL mode, which a file cannot show.
    */
   backslashEscapes?: boolean;
+  /**
+   * Honour the mysql client's `DELIMITER <token>` command: a line that starts
+   * with it, at the start of a statement, changes the statement delimiter
+   * (`DELIMITER ;` restores it). The whole line is blanked, because the
+   * client never sends it to the server. A statement ended by a custom
+   * delimiter is never merged with the next one.
+   */
+  delimiterCommand?: boolean;
 }
 
 /** Whether the dialect reads a backslash in a string as an escape by default. */
@@ -140,7 +177,13 @@ function scan(sql: string, dialect: SqlDialect, opts: ScanOptions = {}): Scan {
       : { ...base, backslashEscapes: opts.backslashEscapes };
   const out: string[] = [];
   const ends: number[] = [];
+  const resumes: number[] = [];
+  const hardEnds = new Set<number>();
   const n = sql.length;
+  // The current statement delimiter, and whether the statement since the last
+  // delimiter holds any code yet (a DELIMITER command must come first).
+  let delimiter = ';';
+  let code = false;
   let i = 0;
   // Depth of open executable comments (`/*!`): their body is code, and the
   // `*/` that closes one is blanked.
@@ -148,6 +191,7 @@ function scan(sql: string, dialect: SqlDialect, opts: ScanOptions = {}): Scan {
   let open = false;
   const execOpens: number[] = [];
   const execCloses: number[] = [];
+  const lineComments = new Set<number>();
 
   const blank = (ch: string) => (ch === '\n' || ch === '\r' ? ch : ' ');
   const fill = (ch: string) => (ch === '\n' || ch === '\r' ? ch : '_');
@@ -165,12 +209,38 @@ function scan(sql: string, dialect: SqlDialect, opts: ScanOptions = {}): Scan {
       continue;
     }
 
+    if (opts.delimiterCommand && execDepth === 0) {
+      // A custom delimiter ends a statement wherever it appears in code.
+      if (delimiter !== ';' && sql.startsWith(delimiter, i)) {
+        ends.push(i);
+        hardEnds.add(i);
+        resumes.push(i + delimiter.length);
+        out.push(' '.repeat(delimiter.length));
+        i += delimiter.length;
+        code = false;
+        continue;
+      }
+      // `DELIMITER <token>` at the start of its line, before any code of a statement.
+      if (!code && (ch === 'D' || ch === 'd') && /^[ \t]*$/.test(sql.slice(sql.lastIndexOf('\n', i - 1) + 1, i))) {
+        DELIMITER_LINE.lastIndex = i;
+        const m = DELIMITER_LINE.exec(sql);
+        if (m) {
+          delimiter = delimiterArg(m[1]) ?? delimiter;
+          // Per UTF-16 unit, so offsets stay aligned past astral characters.
+          out.push(m[0].replace(/[^\r\n]/g, ' '));
+          i += m[0].length;
+          continue;
+        }
+      }
+    }
+
     // Line comments.
     const dash =
       ch === '-' &&
       next === '-' &&
       (!r.dashNeedsSpace || i + 2 >= n || /\s/.test(sql[i + 2]));
     if (dash || (ch === '#' && r.hashComments)) {
+      lineComments.add(i);
       while (i < n && sql[i] !== '\n') {
         out.push(blank(sql[i]));
         i++;
@@ -243,6 +313,7 @@ function scan(sql: string, dialect: SqlDialect, opts: ScanOptions = {}): Scan {
       ) {
         escapes = true;
       }
+      code = true;
       out.push(quote);
       i++;
       let closed = false;
@@ -271,17 +342,28 @@ function scan(sql: string, dialect: SqlDialect, opts: ScanOptions = {}): Scan {
       continue;
     }
 
-    if (ch === ';') ends.push(i);
+    if (ch === ';' && delimiter === ';') {
+      ends.push(i);
+      resumes.push(i + 1);
+      code = false;
+    } else if (!/\s/.test(ch)) {
+      code = true;
+    }
     out.push(ch);
     i++;
   }
 
-  return { masked: out.join(''), ends, open, execOpens, execCloses };
+  return { masked: out.join(''), ends, resumes, hardEnds, open, execOpens, execCloses, lineComments };
 }
 
 /** Blank comments and quoted content, keeping length and line breaks. */
-export function maskSql(sql: string, dialect: SqlDialect = 'generic'): string {
-  return scan(sql, dialect).masked;
+export function maskSql(sql: string, dialect: SqlDialect = 'generic', opts: ScanOptions = {}): string {
+  return scan(sql, dialect, opts).masked;
+}
+
+/** Where each `--` or `#` line comment starts (none inside a string or block comment). */
+export function lineCommentStarts(sql: string, dialect: SqlDialect = 'generic', opts: ScanOptions = {}): Set<number> {
+  return scan(sql, dialect, opts).lineComments;
 }
 
 /** Split a script into statements, each with the line it starts on. */
@@ -298,6 +380,8 @@ interface Segment {
   /** Offsets of the trimmed statement in the input. */
   start: number;
   end: number;
+  /** Ended by a custom DELIMITER, which the mysql client treats as final. */
+  hard: boolean;
 }
 
 function segments(
@@ -305,10 +389,11 @@ function segments(
   dialect: SqlDialect,
   opts: ScanOptions
 ): { masked: string; parts: Segment[] } {
-  const { masked, ends, open, execOpens, execCloses } = scan(sql, dialect, opts);
+  const { masked, ends, resumes, hardEnds, open, execOpens, execCloses } = scan(sql, dialect, opts);
   const parts: Segment[] = [];
   const bounds = [...ends, masked.length];
   let start = 0;
+  let k = 0;
   // Incremental line count: newlines before offset `counted` are in `line`.
   let line = 1;
   let counted = 0;
@@ -333,9 +418,10 @@ function segments(
       if (closer !== undefined) e = closer;
       const stmt: SqlStatement = { text: sql.slice(s, e), code: masked.slice(s, e), line };
       if (last) stmt.open = true;
-      parts.push({ stmt, start: s, end: e });
+      parts.push({ stmt, start: s, end: e, hard: hardEnds.has(end) });
     }
-    start = end + 1;
+    start = k < resumes.length ? resumes[k] : end + 1;
+    k++;
   }
 
   return { masked, parts };
@@ -392,9 +478,10 @@ function openDepth(code: string, dollarQuotes: boolean): { blocks: number; paren
  */
 export function executableStatements(
   sql: string,
-  dialect: SqlDialect = 'generic'
+  dialect: SqlDialect = 'generic',
+  opts: ScanOptions = {}
 ): SqlStatement[] {
-  const { masked, parts } = segments(sql, dialect, {});
+  const { masked, parts } = segments(sql, dialect, opts);
   const { dollarQuotes } = RULES[dialect];
   const out: SqlStatement[] = [];
   let i = 0;
@@ -403,7 +490,9 @@ export function executableStatements(
     let last = first;
     const compound = COMPOUND_HEADER.test(squash(first.stmt.code));
     let { blocks, parens } = openDepth(first.stmt.code, dollarQuotes);
-    while (((compound && blocks > 0) || parens > 0) && i < parts.length) {
+    // A custom delimiter ends the statement whatever the BEGIN/END count says
+    // (a column named `begin` would otherwise swallow what follows).
+    while (((compound && blocks > 0) || parens > 0) && i < parts.length && !last.hard) {
       last = parts[i++];
       const more = openDepth(last.stmt.code, dollarQuotes);
       blocks += more.blocks;
@@ -449,13 +538,26 @@ export function squash(code: string): string {
   return code.replace(/\s+/g, ' ').trim();
 }
 
+// A table or index name in masked code: quoted (its content is masked to
+// `_`, a doubled quote to `__`) or unquoted, which MySQL lets hold any of
+// U+0080..U+FFFF, optionally qualified by a schema.
+export const IDENTIFIER = String.raw`(?:\x60[^\x60]*\x60|"[^"]*"|[\w$\u0080-\uFFFF]+)`;
+export const QUALIFIED_NAME = String.raw`${IDENTIFIER}(?:\s*\.\s*${IDENTIFIER})?`;
+// Between a keyword and a name: spaces, or nothing before a quoted name.
+export const BEFORE_NAME = String.raw`(?:\s+|(?=[\x60"]))`;
+
+const ALTER_HEAD = new RegExp(
+  String.raw`^ALTER (?:ONLINE |IGNORE )?TABLE${BEFORE_NAME}(?:IF EXISTS${BEFORE_NAME})?(?:ONLY )?${QUALIFIED_NAME}\s*`,
+  'i'
+);
+
 /**
  * Parse an `ALTER TABLE` statement into its clause list. Returns null when
  * the statement is not an ALTER TABLE. Expects masked code.
  */
 export function alterTableClauses(code: string): string[] | null {
   const flat = squash(code);
-  const m = /^ALTER (?:ONLINE |IGNORE )?TABLE (?:IF EXISTS )?(?:ONLY )?\S+\s*/i.exec(flat);
+  const m = ALTER_HEAD.exec(flat);
   if (!m) return null;
   return splitTopLevel(flat.slice(m[0].length));
 }

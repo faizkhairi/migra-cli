@@ -1,12 +1,15 @@
 import { describe, it, expect } from 'vitest';
-import { lintSql, lintMigration, parseMysqlVersion, RULES } from '../src/core/lint.js';
+import { lintSql, lintPlainSql, lintMigration, parseMysqlVersion, RULES } from '../src/core/lint.js';
 
 const rules = (sql: string, mysqlVersion = '8.0.35', ignore?: string[]) =>
   lintSql(sql, 'up', 0, { mysqlVersion, ignore }).map((f) => f.rule);
 
-/** Rules other than the always-present advice, for one-statement checks. */
+/**
+ * Lock-hazard rules only, for one-statement checks: drops the always-present
+ * advice and `destructive` (which has its own tests in lint-rules.test.ts).
+ */
 const hazards = (sql: string, mysqlVersion = '8.0.35') =>
-  rules(sql, mysqlVersion).filter((r) => r !== 'no-algorithm-lock');
+  rules(sql, mysqlVersion).filter((r) => r !== 'no-algorithm-lock' && r !== 'destructive');
 
 describe('mysql-unsupported-if-exists', () => {
   it.each([
@@ -27,7 +30,7 @@ describe('mysql-unsupported-if-exists', () => {
 
   it('accepts the IF [NOT] EXISTS forms MySQL does support', () => {
     expect(rules('CREATE TABLE IF NOT EXISTS t (id INT)')).toEqual([]);
-    expect(rules('DROP TABLE IF EXISTS t')).toEqual([]);
+    expect(hazards('DROP TABLE IF EXISTS t')).toEqual([]);
   });
 
   it('ignores the phrase inside a comment or a string', () => {
@@ -275,6 +278,10 @@ CREATE TABLE z (id INT);`;
       ...lintMigration('SELECT 1;').map((f) => f.rule),
       ...lintMigration('-- UP\nSELECT 1;\n-- DOWN: note\nSELECT 1;').map((f) => f.rule),
       ...lintMigration('-- UP\n-- not written yet\n-- DOWN\nSELECT 1;').map((f) => f.rule),
+      ...lintSql('DROP TABLE a;\nDELETE FROM b;\nALTER TABLE c ADD SPATIAL INDEX (g), ADD s INT AS (1) STORED, PARTITION BY HASH(id)', 'up', 0).map((f) => f.rule),
+      ...lintSql('CREATE TABLE IF NOT EXISTS a (id INT);\nCREATE TABLE b (id INT);', 'up', 0).map((f) => f.rule),
+      ...lintSql('RENAME TABLE a TO b', 'up', 0).map((f) => f.rule),
+      ...lintPlainSql('-- migra-lint-disable-next-line no-such-rule\nSELECT 1;').map((f) => f.rule),
     ]);
     expect([...ids].sort()).toEqual(Object.keys(RULES).sort());
   });

@@ -86,6 +86,20 @@ TABLE users;`;
     expect(warnings[0].line).toBe(1);
   });
 
+  it.each([
+    ['a quoted name with no space before it', 'ALTER TABLE`users` DROP email;'],
+    ['a quoted name with no space after it', 'ALTER TABLE `users`DROP email;'],
+    ['a schema-qualified name with spaces', 'ALTER TABLE app . users DROP email;'],
+    ['a quoted schema-qualified name', 'ALTER TABLE `app`.`users` DROP email;'],
+    ['a SQLite bracket-quoted name', 'ALTER TABLE [users] DROP email;'],
+    ['a SQLite single-quoted name', "ALTER TABLE 'users' DROP email;"],
+    ['a bracket-quoted schema and table', 'ALTER TABLE [dbo].[users] DROP email;'],
+    ['a three-part name', 'ALTER TABLE mydb.public.users DROP email;'],
+    ['a quoted three-part name', 'ALTER TABLE "mydb"."public"."users" DROP email;'],
+  ])('reports DROP COLUMN without the COLUMN keyword after %s', (_name, sql) => {
+    expect(checkSafety(sql)).toEqual([{ label: 'DROP COLUMN', line: 1 }]);
+  });
+
   it('reports ALTER TABLE ... DROP COLUMN once, not twice', () => {
     const warnings = checkSafety('ALTER TABLE users DROP COLUMN email;');
     expect(warnings).toHaveLength(1);
@@ -308,5 +322,51 @@ describe('checkSafety: adjacent string literals', () => {
 
   it('does not join literals separated by code', () => {
     expect(checkSafety("SET @a = 'DROP ', @b = 'TABLE users';", { dialect: 'mysql' })).toEqual([]);
+  });
+});
+
+describe('checkSafety: ALTER TABLE name forms', () => {
+  const drops = (sql: string, dialect?: 'sqlite') => checkSafety(sql, { dialect }).map((w) => w.label);
+  const expectDrop = (statements: string[]) => {
+    for (const sql of statements) {
+      expect(drops(sql), sql).toEqual(['DROP COLUMN']);
+      expect(drops(sql, 'sqlite'), `sqlite: ${sql}`).toEqual(['DROP COLUMN']);
+    }
+  };
+
+  it('reads a bracketed name that holds a space', () => {
+    expectDrop(['ALTER TABLE [user accounts] DROP email']);
+  });
+
+  it('needs no space around a bracketed or single-quoted name', () => {
+    expectDrop([
+      'ALTER TABLE [users]DROP email',
+      'ALTER TABLE[users] DROP email',
+      "ALTER TABLE 'users'DROP email",
+      "ALTER TABLE'users' DROP email",
+    ]);
+  });
+
+  it('reads spaced dots and three-part names', () => {
+    expectDrop([
+      "ALTER TABLE 'main' . 'users' DROP email",
+      'ALTER TABLE main . [users] DROP email',
+      'ALTER TABLE [dbo] . [users] DROP email',
+      'ALTER TABLE db . s . t DROP email',
+    ]);
+  });
+
+  it('reads the PostgreSQL descendant marker', () => {
+    expectDrop(['ALTER TABLE users * DROP email', 'ALTER TABLE ONLY users * DROP email']);
+  });
+
+  it('reads the MariaDB lock-wait and online flags', () => {
+    expectDrop([
+      'ALTER TABLE t WAIT 10 DROP c',
+      'ALTER TABLE t NOWAIT DROP c',
+      'ALTER ONLINE IGNORE TABLE t DROP c',
+      'ALTER OFFLINE TABLE t DROP c',
+      'ALTER IGNORE ONLINE TABLE `t` NOWAIT DROP c',
+    ]);
   });
 });

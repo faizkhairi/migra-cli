@@ -360,3 +360,101 @@ describe('executableStatements', () => {
     ]);
   });
 });
+
+describe('DELIMITER command (delimiterCommand option)', () => {
+  const D = { delimiterCommand: true };
+  const split = (sql: string) => splitStatements(sql, 'mysql', D).map((s) => [s.line, s.text]);
+
+  it('takes the first argument as the delimiter, strips its quotes and ignores the rest of the line', () => {
+    const sql = "DELIMITER '//' set for routines\nSELECT 1; SELECT 2//\nDELIMITER ; back\nSELECT 3;";
+    expect(split(sql)).toEqual([
+      [2, 'SELECT 1; SELECT 2'],
+      [4, 'SELECT 3'],
+    ]);
+  });
+
+  it('never merges statements across a custom delimiter (a column named begin opens no block)', () => {
+    const sql = 'DELIMITER $$\nCREATE PROCEDURE p() BEGIN SELECT begin FROM slots; END$$\nDELIMITER ;\nDROP TABLE users;';
+    expect(executableStatements(sql, 'mysql', D).map((s) => [s.line, s.text])).toEqual([
+      [2, 'CREATE PROCEDURE p() BEGIN SELECT begin FROM slots; END'],
+      [4, 'DROP TABLE users'],
+    ]);
+  });
+
+  it('splits a routine body on the custom delimiter, not on its inner semicolons', () => {
+    const sql = `DELIMITER $$
+CREATE TRIGGER t1 BEFORE INSERT ON a FOR EACH ROW
+BEGIN
+  SET NEW.x = 1;
+  SET NEW.y = 2;
+END$$
+DELIMITER ;
+SELECT 1;
+SELECT 2;`;
+    expect(split(sql)).toEqual([
+      [2, 'CREATE TRIGGER t1 BEFORE INSERT ON a FOR EACH ROW\nBEGIN\n  SET NEW.x = 1;\n  SET NEW.y = 2;\nEND'],
+      [8, 'SELECT 1'],
+      [9, 'SELECT 2'],
+    ]);
+  });
+
+  it('takes any delimiter, in any case, and a delimiter of more than one character', () => {
+    expect(split('delimiter //\nSELECT 1; SELECT 2 //\nSELECT 3 //')).toEqual([
+      [2, 'SELECT 1; SELECT 2'],
+      [3, 'SELECT 3'],
+    ]);
+    expect(split('DELIMITER ;;\nSELECT 1;;\nDELIMITER ;\nSELECT 2;')).toEqual([
+      [2, 'SELECT 1'],
+      [4, 'SELECT 2'],
+    ]);
+  });
+
+  it('does not end a statement on the delimiter inside a string, an identifier or a comment', () => {
+    const sql = "DELIMITER $$\nSELECT '$$', `a$$b` -- $$\nFROM t $$";
+    expect(split(sql)).toEqual([[2, "SELECT '$$', `a$$b` -- $$\nFROM t"]]);
+  });
+
+  it('reads DELIMITER only at the start of a statement', () => {
+    // A column named delimiter inside a CREATE TABLE is not the command.
+    const sql = 'CREATE TABLE t (\n  delimiter CHAR(1)\n);\nSELECT 1;';
+    expect(split(sql).map((s) => s[0])).toEqual([1, 4]);
+    // Nor is a word that only starts with it.
+    expect(split('DELIMITERS $$\nSELECT 1;')).toEqual([[1, 'DELIMITERS $$\nSELECT 1']]);
+  });
+
+  it('ignores DELIMITER inside a comment', () => {
+    // Still split on `;`: the commented command did not change the delimiter.
+    expect(split('-- DELIMITER $$\nSELECT 1; SELECT 2;').map((s) => s[1])).toEqual(['SELECT 1', 'SELECT 2']);
+  });
+
+  it('is off by default, as migra up sends the file to the server', () => {
+    const stmts = splitStatements('DELIMITER $$\nSELECT 1; SELECT 2 $$', 'mysql');
+    expect(stmts.map((s) => s.text)).toEqual(['DELIMITER $$\nSELECT 1', 'SELECT 2 $$']);
+  });
+
+  it('keeps executableStatements grouping intact with a custom delimiter', () => {
+    const sql = `DELIMITER //
+CREATE PROCEDURE p()
+BEGIN
+  DELETE FROM a;
+  DROP TABLE b;
+END //
+DELIMITER ;
+SELECT 1;`;
+    expect(executableStatements(sql, 'mysql', D).map((s) => s.line)).toEqual([2, 8]);
+  });
+
+  it('blanks the command line and the delimiter in masked code', () => {
+    expect(maskSql('DELIMITER $$\nSELECT 1 $$', 'mysql', D)).toBe('            \nSELECT 1   ');
+  });
+});
+
+describe('tokenizer edge cases the linter relies on', () => {
+  it('a semicolon in a string does not split; a DROP and a semicolon in a comment are blanked', () => {
+    const stmts = splitStatements("INSERT INTO t VALUES ('a;b');\nSELECT /* DROP TABLE t; */ 1", 'mysql');
+    expect(stmts.map((s) => s.text)).toEqual(["INSERT INTO t VALUES ('a;b')", 'SELECT /* DROP TABLE t; */ 1']);
+    expect(stmts[0].code).toBe("INSERT INTO t VALUES ('___')");
+    // The 19-character comment becomes 19 spaces; the spaces around it stay.
+    expect(stmts[1].code).toBe(`SELECT ${' '.repeat(19)} 1`);
+  });
+});

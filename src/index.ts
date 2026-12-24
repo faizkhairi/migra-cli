@@ -108,12 +108,13 @@ program
 
 program
   .command('lint')
-  .description('Check migrations for MySQL lock hazards and MySQL-incompatible syntax')
-  .argument('[files...]', 'Migration files to lint (default: pending migrations)')
+  .description('Check migrations and .sql files for MySQL lock hazards, data loss and MySQL-incompatible syntax')
+  .argument('[paths...]', 'Migration files, .sql files or directories to walk for .sql files (default: pending migrations)')
   .option('--mysql-version <version>', 'Target MySQL server version, x.y or x.y.z', DEFAULT_MYSQL_VERSION)
-  .option('--format <format>', 'Output format: text or json', 'text')
+  .option('--format <format>', 'Output format: text, json or sarif', 'text')
   .option('-a, --all', 'Lint every migration in migrationsDir (no database connection)')
   .option('--ignore <rules>', 'Comma-separated rule ids to skip')
+  .option('--strict', 'Report destructive statements as errors')
   // A usage error (unknown option, missing value) must not exit 1, which
   // means error findings. Commander has already printed the message.
   .exitOverride((err) => process.exit(err.exitCode === 0 ? 0 : 2))
