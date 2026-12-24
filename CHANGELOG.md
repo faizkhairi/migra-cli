@@ -10,10 +10,14 @@ All notable changes to this project are documented in this file.
   as migra migrations, and walks a directory argument for `.sql` files
   (sorted, following symbolic links, skipping `node_modules` and dot
   directories). A Prisma `migration.sql` is always plain SQL; otherwise a
-  file with a real `-- UP` or `-- DOWN` line, or a file directly in
-  `migrationsDir`, is a migra migration, and any other file is plain SQL,
-  checked as one script without the section rules or `non-atomic-ddl`.
+  file directly in `migrationsDir`, or one whose `-- UP` marker line comes
+  before every statement, is a migra migration, and any other file is plain
+  SQL, checked as one script without the section rules or `non-atomic-ddl`.
   Paths need no `migra.json`.
+- `migra lint` reads UTF-8 and, with a byte order mark, UTF-16 files.
+- New rules: `rename-table` (warning: `RENAME TABLE` or
+  `ALTER TABLE ... RENAME` of a table the file did not create) and
+  `unknown-suppression` (warning: a suppression comment naming no real rule).
 - Plain SQL honours the mysql client's `DELIMITER` command, read as the
   client reads it, so a routine written for the mysql client is linted as
   one statement.
@@ -31,8 +35,9 @@ All notable changes to this project are documented in this file.
 - `--format sarif`: a SARIF 2.1.0 log for GitHub code scanning, with one
   rule per lint rule (level, summary, fix, link to its README section) and
   repository-relative, forward-slash paths with 1-based lines.
-- Inline suppression: `-- migra-lint-disable-next-line <rule>[, <rule>]`
-  turns the named rules off for the statement on the next line.
+- Inline suppression: `-- migra-lint-disable-next-line <rule>[, <rule>][: reason]`
+  turns the named rules off for the statement on the next line. Only a real
+  line comment counts.
 - Every finding carries a fix hint (`hint` in JSON, a `fix:` line in text
   output).
 
@@ -47,7 +52,8 @@ All notable changes to this project are documented in this file.
 - Tables created earlier in the same section with a plain `CREATE TABLE`
   are new and empty, so the lock, rebuild, `no-algorithm-lock` and
   `unbounded-dml` rules skip a statement that touches only such a table (a
-  Prisma init migration lints clean).
+  Prisma init migration lints clean). `CREATE TABLE ... SELECT` does not
+  count, and a drop or rename ends the exemption for the old name.
 - The linter splits statements the way `migra up` sends them, so a trigger
   or routine body (`BEGIN ... END`) is one statement instead of being linted
   piece by piece.

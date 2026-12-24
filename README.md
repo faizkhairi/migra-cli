@@ -160,11 +160,16 @@ together with `--all`, no database for the pending list), and 0 otherwise.
 
 - A Prisma `migration.sql` is always plain SQL, checked as one script with
   no section rules.
-- A file with a real `-- UP` or `-- DOWN` marker line is a migra
-  migration: both sections are checked, and the section rules apply.
-- A file directly in `migrationsDir` is a migra migration too, so a missing
-  `-- UP` is reported there.
-- Any other file is plain SQL.
+- A file directly in `migrationsDir` is a migra migration: both sections are
+  checked, the section rules apply, and a missing `-- UP` is reported.
+- Any other file is a migra migration only when a `-- UP` marker line comes
+  before every statement (comments and blank lines may precede it). A marker
+  inside a string or a block comment does not count.
+- Every other file is plain SQL, and every statement in it is linted, even
+  below a line that looks like a marker.
+- A file is read as UTF-8, or as UTF-16 when it starts with a byte order mark
+  (what Windows PowerShell 5.1 writes for `>`). `migra up` reads UTF-8 only,
+  so save a migra migration as UTF-8.
 - A directory is walked for `.sql` files, in sorted order, skipping
   `node_modules` and directories whose name starts with a dot. Symbolic
   links are followed, and each real directory is walked once.
@@ -198,6 +203,7 @@ does not (see Destructive migration safety).
 | [`blocking-stored-generated-column`](#blocking-stored-generated-column) | error | adding a `STORED` generated column (COPY only) |
 | [`blocking-partition-change`](#blocking-partition-change) | error | `PARTITION BY`, `REMOVE PARTITIONING`, `COALESCE`, `REORGANIZE`, `REBUILD` or `OPTIMIZE PARTITION` (no concurrent DML) |
 | [`destructive`](#destructive) | warning | `DROP TABLE`, `DROP DATABASE` / `SCHEMA`, `TRUNCATE`, and `DROP COLUMN` / `DROP PARTITION` / `TRUNCATE PARTITION` in `ALTER TABLE`; an error with `--strict` |
+| [`rename-table`](#rename-table) | warning | `RENAME TABLE` and `ALTER TABLE ... RENAME` of a table the file did not create: code that uses the old name fails |
 | [`column-definition-change`](#column-definition-change) | warning | `MODIFY` / `CHANGE`: a type change copies the table, a NULL/NOT NULL change rebuilds it |
 | [`table-rebuild`](#table-rebuild) | warning | `ADD PRIMARY KEY`, `ROW_FORMAT`, `FORCE`, `ENGINE=`; `ADD COLUMN` before 8.0.12; `ADD COLUMN ... FIRST/AFTER` and `DROP COLUMN` before 8.0.29; `ADD COLUMN` / `DROP COLUMN` with `ALGORITHM=INPLACE` on any version |
 | [`non-atomic-ddl`](#non-atomic-ddl) | warning | a section with more than one statement where at least one is DDL: MySQL commits before and after each DDL statement |
@@ -205,19 +211,23 @@ does not (see Destructive migration safety).
 | [`empty-section`](#empty-section) | warning | an UP or DOWN section with only comments (a new `blank` template): `migra up` or `migra down` refuses it until it has SQL |
 | [`non-idempotent`](#non-idempotent) | info | `CREATE TABLE` without `IF NOT EXISTS`, or `CREATE INDEX`, in a file or section whose other statements are written to run again |
 | [`no-algorithm-lock`](#no-algorithm-lock) | info | `ALTER TABLE` / `CREATE INDEX` without `ALGORITHM=` or `LOCK=`; the message names the clause to add |
+| [`unknown-suppression`](#unknown-suppression) | warning | a suppression comment that names something that is not a rule id |
 
 Section rules (`missing-up-section`, `ambiguous-section-marker`,
 `missing-down-section`, `empty-section`) and `non-atomic-ddl` apply to migra
-migrations only. `destructive` is not reported in a DOWN section, where
-dropping what UP created is the point.
+migrations only. `destructive` and `rename-table` are not reported in a DOWN
+section, where undoing UP is the point.
 
 A table created earlier in the same file or section with a plain
 `CREATE TABLE` is new and empty, so the rules about locking or rewriting a
 live table (`unbounded-dml`, `explicit-blocking-ddl`, the `blocking-*` rules,
 `column-definition-change`, `table-rebuild`, `no-algorithm-lock`) skip a statement that touches only
 that table, and a Prisma init migration lints clean. `CREATE TABLE IF NOT EXISTS` does not count, because the table
-may already exist. `mysql-unsupported-if-exists` and `destructive` still
-apply to new tables.
+may already exist, and neither does `CREATE TABLE ... SELECT` (or `AS TABLE`
+/ `AS VALUES`), which starts with rows. A later `DROP TABLE` or rename ends
+the exemption for the old name; renaming a new table carries it to the new
+name. `mysql-unsupported-if-exists` and `destructive` still apply to new
+tables.
 
 Naming the algorithm turns a silent fallback into an error at run time:
 with `ALGORITHM=INSTANT` or `LOCK=NONE` the server refuses an operation it
@@ -259,9 +269,11 @@ DROP TABLE legacy_sessions;
 UPDATE settings SET theme = 'light';
 ```
 
-The rule ids are required; text after them is a free-form reason. The
-directive must be a real comment: inside a string, or written `--` with no
-space after it (which MySQL does not read as a comment), it does nothing.
+The rule ids are required, separated by commas or spaces; a reason goes after
+a colon. A word before the colon that is not a rule id is reported as
+`unknown-suppression`. The directive must be a real line comment: inside a
+string or a `/* */` block comment, or written `--` with no space after it
+(which MySQL does not read as a comment), it does nothing.
 `--ignore` turns a rule off for every file instead.
 
 #### Options
@@ -292,6 +304,9 @@ that its rules cover MySQL only and exits 0.
 result per finding, with a forward-slash path relative to the repository
 root and a 1-based line. When linting cannot run, the error goes to stderr
 only and the exit code is 2, so stdout never holds a half-written log.
+
+The workflow below uses the published package. `--format sarif` ships in the
+first release after 2.1.1, so it needs that release or later.
 
 ```yaml
 name: migration lint
@@ -425,6 +440,13 @@ Dropped tables, databases, columns and partitions, and truncated data, are
 gone: a rollback cannot bring them back. Fix: back the data up or rename
 instead of dropping; once the drop is intended, suppress the line.
 
+#### `rename-table`
+
+A renamed table is gone under its old name as soon as the statement runs,
+while application code already deployed may still use it. Fix: ship code that
+works with both names first, or leave a view under the old name; once the
+rename is intended, suppress the line.
+
 #### `column-definition-change`
 
 Source: 17.12.1, column operations (changing the data type is COPY only;
@@ -469,6 +491,12 @@ migration.
 Source: 17.12.1 (which operations allow INSTANT, or INPLACE with concurrent
 DML) and 17.12.2 (a `LOCK` clause less restrictive than the operation
 permits makes the statement fail). Fix: add the clause the message names.
+
+#### `unknown-suppression`
+
+A `migra-lint-disable-next-line` comment names a word that is not a rule id,
+usually a typo or a reason written without a colon. Fix: correct the id, or
+put the reason after a colon.
 
 ### Generate Options
 
