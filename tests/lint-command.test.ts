@@ -7,6 +7,7 @@ import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import { lint } from '../src/commands/lint.js';
 import { RULES } from '../src/core/lint.js';
+import { artifactLocation } from '../src/core/sarif.js';
 import type { MigraConfig } from '../src/types.js';
 
 let dir: string;
@@ -432,5 +433,54 @@ describe('migra lint: end to end through the CLI entry', { timeout: 30_000 }, ()
     const r = run('backfill.sql');
     expect(r.status).toBe(0);
     expect(r.stdout).toContain('0 error(s), 0 warning(s), 0 info');
+  });
+});
+
+const rules = () => json().findings.map((f: { rule: string }) => f.rule);
+
+describe('lint command: telling a migra migration from plain SQL', () => {
+  const sql = async (body: string) => {
+    const path = join(dir, 'x.sql');
+    writeFileSync(path, body);
+    const code = await lint([path], mysql(), { format: 'json' });
+    return { code, rules: rules() };
+  };
+
+  it('lints every statement when a marker-like comment follows SQL', async () => {
+    const r = await sql('DROP TABLE users;\nDELETE FROM accounts;\n-- Up\nSELECT 1;\n');
+    expect(r).toEqual({ code: 1, rules: ['destructive', 'unbounded-dml'] });
+  });
+
+  it('does not read a marker inside a string literal or a block comment', async () => {
+    expect((await sql("INSERT INTO n VALUES ('a\n-- UP\n');\nDELETE FROM t;")).rules).toEqual(['unbounded-dml']);
+    out = [];
+    expect((await sql('/*\n-- UP\n*/\nDELETE FROM t;')).rules).toEqual(['unbounded-dml']);
+  });
+
+  it('reads a file with comments above its UP marker as a migration', async () => {
+    const r = await sql('-- add a table\n/* ticket 1 */\n-- UP\nCREATE TABLE a (id INT);');
+    expect(r.rules).toEqual(['missing-down-section']);
+  });
+});
+
+describe('lint command: file encodings', () => {
+  const le = Buffer.from('\uFEFFDELETE FROM sessions;\r\n', 'utf16le');
+  it.each([
+    ['UTF-16 LE', le],
+    ['UTF-16 BE', Buffer.from(le).swap16()],
+    ['UTF-8 with BOM', Buffer.from('\uFEFFDELETE FROM sessions;\r\n', 'utf-8')],
+  ])('decodes %s', async (_name, bytes) => {
+    const path = join(dir, 'enc.sql');
+    writeFileSync(path, bytes);
+    expect(await lint([path], null, { format: 'json' })).toBe(1);
+    expect(rules()).toEqual(['unbounded-dml']);
+  });
+});
+
+describe('SARIF artifact location', () => {
+  it('keeps a file whose name starts with two dots relative to the root', () => {
+    expect(artifactLocation(join(dir, '..x.sql'), dir)).toEqual({ uri: '..x.sql', uriBaseId: '%SRCROOT%' });
+    expect(artifactLocation(join(dir, '..d', 'a.sql'), dir).uri).toBe('..d/a.sql');
+    expect(artifactLocation(join(dir, '..', 'a.sql'), dir).uriBaseId).toBeUndefined();
   });
 });

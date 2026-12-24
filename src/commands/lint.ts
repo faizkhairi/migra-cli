@@ -11,7 +11,7 @@ import {
   parseMysqlVersion,
   type LintFinding,
 } from '../core/lint.js';
-import { parseMigration } from '../core/parser.js';
+import { startsWithUpMarker } from '../core/parser.js';
 import { findRepoRoot, toSarif } from '../core/sarif.js';
 import { dialectForClient } from '../core/sql.js';
 import { errorMessage } from '../core/errors.js';
@@ -84,17 +84,28 @@ function sameDir(a: string, b: string): boolean {
 
 /**
  * Whether a file is a migra migration (UP/DOWN sections) or plain SQL. A
- * Prisma `migration.sql` is always plain SQL (Prisma runs the whole file, so
- * a marker-like comment in it must not hide the SQL above it). Otherwise a
- * file with a real `-- UP` or `-- DOWN` marker line is a migration, a file
- * directly in `migrationsDir` is a migration (so a missing marker is
- * reported), and anything else is plain SQL.
+ * Prisma `migration.sql` is always plain SQL. A file directly in
+ * `migrationsDir` is a migration (so a missing marker is reported). Any
+ * other file is a migration only when a `-- UP` marker line comes before
+ * every statement; otherwise it is plain SQL and all of it is linted.
  */
 function isMigraMigration(file: string, content: string, migrationsDir: string | null): boolean {
   if (basename(file).toLowerCase() === 'migration.sql') return false;
-  const parsed = parseMigration(content);
-  if (parsed.upMarkerLine > 0 || parsed.downMarkerLine > 0) return true;
-  return migrationsDir !== null && sameDir(dirname(file), migrationsDir);
+  if (migrationsDir !== null && sameDir(dirname(file), migrationsDir)) return true;
+  return startsWithUpMarker(content);
+}
+
+/**
+ * The text of a SQL file: UTF-16 with a byte order mark (what Windows
+ * PowerShell 5.1 writes for `>`), otherwise UTF-8. The mark is dropped.
+ */
+function decodeSql(bytes: Buffer): string {
+  const le = bytes[0] === 0xff && bytes[1] === 0xfe;
+  const be = bytes[0] === 0xfe && bytes[1] === 0xff;
+  if (!le && !be) return new TextDecoder('utf-8').decode(bytes);
+  // A copy of whole code units, so swapping leaves the input alone.
+  const units = Buffer.from(bytes.subarray(0, bytes.length - (bytes.length % 2)));
+  return new TextDecoder('utf-16le').decode(be ? units.swap16() : units);
 }
 
 /** Exit codes: 0 clean or warnings only, 1 error-level findings, 2 could not lint. */
@@ -206,7 +217,7 @@ export async function lint(
     let content: string;
     try {
       if (!statSync(file).isFile()) return fail(`Not a file: ${file}`);
-      content = readFileSync(file, 'utf-8');
+      content = decodeSql(readFileSync(file));
     } catch {
       return fail(`File not found or not readable: ${file}`);
     }

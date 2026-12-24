@@ -4,7 +4,7 @@
  */
 
 import { existsSync, readFileSync } from 'node:fs';
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { RULES, type LintFinding, type Severity } from './lint.js';
 
@@ -43,7 +43,7 @@ export function findRepoRoot(dir: string): string {
  */
 export function artifactLocation(file: string, root: string): { uri: string; uriBaseId?: string } {
   const rel = relative(root, resolve(file));
-  if (rel === '' || rel.startsWith('..') || isAbsolute(rel)) {
+  if (rel === '' || rel === '..' || rel.startsWith('..' + sep) || isAbsolute(rel)) {
     return { uri: pathToFileURL(resolve(file)).href };
   }
   const uri = rel

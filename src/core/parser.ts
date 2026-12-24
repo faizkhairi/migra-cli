@@ -22,6 +22,8 @@
  * inside a block comment or a string counts too.
  */
 
+import { splitStatements } from './sql.js';
+
 export interface ParsedMigration {
   up: string;
   down: string;
@@ -104,6 +106,19 @@ export function parseMigration(input: string): ParsedMigration {
     downMarkerLine,
     ambiguousMarkers,
   };
+}
+
+/**
+ * Whether the file opens as a migra migration: a `-- UP` marker line that is
+ * a real comment (not text in a string or a block comment) with no statement
+ * before it. Used by `migra lint` for files outside `migrationsDir`, so that
+ * a marker-like comment further down never hides the SQL above it.
+ */
+export function startsWithUpMarker(input: string): boolean {
+  const content = input.replace(/^\uFEFF/, '');
+  const up = UP_MARKER.exec(content);
+  // No segment before the marker: no statement, and no string or block comment left open.
+  return up !== null && splitStatements(content.slice(0, up.index), 'mysql').length === 0;
 }
 
 /**
